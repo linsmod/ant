@@ -5061,7 +5061,16 @@ bool js_get_plain_index(ant_t *js, ant_value_t obj, uint32_t idx, ant_value_t *o
   ant_object_t *ptr = vtype(obj) == kTypeObject ? js_obj_ptr(obj) : NULL;
   if (!ptr) return false;
   
-  if (ptr->flags.is_exotic) return buffer_typedarray_get_index(js, obj, idx, out);
+  if (ptr->flags.is_exotic) {
+    /* Only typed arrays answer indexes through the buffer reader; any other
+     * exotic object (a DOM NodeList/NamedNodeMap wrapper answers through its own
+     * getter) has to fall through to the generic property path, otherwise the
+     * reader dereferences the object's native pointer as TypedArrayData. */
+    TypedArrayData *ta = buffer_get_typedarray_data(obj);
+
+    if (Ant_Buffer_ViewIsLive(ta)) return buffer_typedarray_get_index(js, obj, idx, out);
+    return false;
+  }
   if (!ptr->shape) return false;
   
   ant_value_t str = ptr->extra_slots 

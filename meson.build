@@ -358,6 +358,18 @@ bridge_indexed_keys_test = executable(
   build_by_default: false
 )
 test('bridge-indexed-keys', bridge_indexed_keys_test, timeout: 120)
+# A numeric index read on an exotic object must not assume TypedArrayData: any
+# non-typed-array exotic object used to crash on obj[0] (the DOM bridge's
+# NodeList/NamedNodeMap wrappers answer indexes through their own getter).
+exotic_index_get_test = executable(
+  'test-exotic-index-get',
+  files('tests/test_exotic_index_get.c'),
+  include_directories: [include, include_directories('bridge')],
+  dependencies: libant_dep,
+  c_args: ['-std=gnu23', '-UNDEBUG'],
+  build_by_default: false
+)
+test('exotic-index-get', exotic_index_get_test, timeout: 120)
 
 # The host abort path runs from another thread. Atomics.wait() without a timeout
 # must observe it (a plain condvar wait blocked forever), and the engine table
