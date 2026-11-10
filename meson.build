@@ -345,6 +345,19 @@ bridge_interfaces_test = executable(
   build_by_default: false
 )
 test('bridge-interfaces', bridge_interfaces_test, timeout: 120)
+# Indexed own keys: a NodeList/HTMLCollection wrapper is array-like, so
+# Object.keys/for-in/hasOwnProperty must see 0..length-1. The embedder declares
+# the object indexed (antb_object_set_indexed_keys) and answers `length` through
+# the normal property dispatch.
+bridge_indexed_keys_test = executable(
+  'test-bridge-indexed-keys',
+  files('tests/test_bridge_indexed_keys.c', 'bridge/AntBridge.c'),
+  include_directories: [include, include_directories('bridge')],
+  dependencies: libant_dep,
+  c_args: ['-std=gnu23', '-UNDEBUG'],
+  build_by_default: false
+)
+test('bridge-indexed-keys', bridge_indexed_keys_test, timeout: 120)
 
 # The host abort path runs from another thread. Atomics.wait() without a timeout
 # must observe it (a plain condvar wait blocked forever), and the engine table

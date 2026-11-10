@@ -17,11 +17,22 @@ typedef enum: uint8_t {
   ANT_EXOTIC_KEYS_NUMERIC,
 } ant_exotic_keys_t;
 
+/* Appends the object's host-provided own keys to `arr` starting at *out_idx and
+ * bumps *out_idx for each one (the embedder knows which indexes exist; e.g. a
+ * DOM NodeList wrapper answers 0..length-1). */
+typedef void (*ant_exotic_own_keys_fn)(ant_t *, ant_value_t, ant_value_t, ant_offset_t *);
+
+/* True when `key` is one of the object's host-provided own keys (the bridge's
+ * hasOwnProperty answer for an indexed wrapper). */
+typedef bool (*ant_exotic_own_key_has_fn)(ant_t *, ant_value_t, const char *, size_t);
+
 typedef struct {
   ant_value_t (*getter)(ant_t *, ant_value_t, const char *, size_t);
   bool (*setter)(ant_t *, ant_value_t, const char *, size_t, ant_value_t);
   bool (*deleter)(ant_t *, ant_value_t, const char *, size_t);
   ant_value_t (*definer)(ant_t *, ant_value_t, const char *, size_t, ant_value_t value, bool has_value, bool plain_data);
+  ant_exotic_own_keys_fn own_keys;
+  ant_exotic_own_key_has_fn own_key_has;
   ant_exotic_keys_t keys;
 } ant_exotic_ops_t;
 

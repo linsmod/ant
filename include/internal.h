@@ -364,6 +364,11 @@ bool js_is_prototype_of(ant_t *js, ant_value_t proto_obj, ant_value_t obj);
 bool js_chain_may_override_has_instance(ant_t *js, ant_value_t obj, bool guard_absence);
 bool js_instance_of_proto(ant_t *js, ant_value_t obj, ant_value_t ctor_proto);
 void js_set_exotic_ops(ant_value_t obj, const ant_exotic_ops_t *ops);
+/* Host-provided own keys for an indexed exotic object (NodeList wrappers):
+ * installed separately from js_set_getter so the property dispatch stays. */
+void js_set_exotic_indexed(
+  ant_value_t obj, ant_exotic_own_keys_fn keys, ant_exotic_own_key_has_fn has
+);
 
 ant_value_t js_call_getter(ant_t *js, ant_value_t receiver, ant_value_t getter);
 ant_value_t js_call_setter(ant_t *js, ant_value_t receiver, ant_value_t setter, ant_value_t value);

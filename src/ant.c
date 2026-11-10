@@ -8881,6 +8881,12 @@ ant_value_t js_own_property_keys(ant_t *js, ant_value_t obj, bool include_symbol
   if (Ant_Buffer_ViewIsLive(typed))
     own_keys_push_string_indexes(js, arr, &out_idx, (ant_offset_t)typed->length);
 
+  /* Host-provided indexes (DOM NodeList/HTMLCollection wrappers): the embedder
+   * answers which keys exist, the same way a typed array knows its length. */
+
+  if (ptr && ptr->flags.is_exotic && ptr->exotic_ops && ptr->exotic_ops->own_keys)
+    ptr->exotic_ops->own_keys(js, obj, arr, &out_idx);
+
   if (!ptr || !ptr->shape) goto done;
   bool is_arr = (vtype(obj) == kTypeArray);
   uint32_t count = ant_shape_count(ptr->shape);
@@ -9668,6 +9674,31 @@ static ant_value_t for_in_keys_collect_ordinary_own(
   return js_mkundef();
 }
 
+static ant_value_t for_in_keys_add_host_own_keys(
+  ant_t *js, ant_value_t out, ant_value_t seen, ant_value_t obj, ant_object_t *ptr
+) {
+  GC_ROOT_SAVE(root_mark, js);
+  ant_value_t tmp = mkarr(js);
+  ant_offset_t count = 0;
+
+  GC_ROOT_PIN(js, out);
+  GC_ROOT_PIN(js, seen);
+  GC_ROOT_PIN(js, tmp);
+
+  ptr->exotic_ops->own_keys(js, obj, tmp, &count);
+
+  for (ant_offset_t i = 0; i < count; i++) {
+    ant_value_t key = arr_get(js, tmp, i);
+
+    if (vtype(key) != kTypeString) continue;
+    ant_value_t r = for_in_keys_add(js, out, seen, key);
+    if (is_err(r)) { GC_ROOT_RESTORE(js, root_mark); return r; }
+  }
+
+  GC_ROOT_RESTORE(js, root_mark);
+  return js_mkundef();
+}
+
 static ant_value_t for_in_keys_add_exotic_indices(
   ant_t *js, ant_value_t out, ant_value_t seen, ant_value_t obj, ant_object_t *ptr
 ) {
@@ -9677,6 +9708,10 @@ static ant_value_t for_in_keys_add_exotic_indices(
   TypedArrayData *typed = ptr->flags.is_exotic ? buffer_get_typedarray_data(obj) : NULL;
   if (Ant_Buffer_ViewIsLive(typed))
     return for_in_keys_add_indices(js, out, seen, (ant_offset_t)typed->length);
+  /* Host-provided indexes (a DOM NodeList wrapper): same role as a typed
+   * array's length, so for-in lists them like a browser does. */
+  if (ptr->flags.is_exotic && ptr->exotic_ops && ptr->exotic_ops->own_keys)
+    return for_in_keys_add_host_own_keys(js, out, seen, obj, ptr);
   return js_mkundef();
 }
 
@@ -10205,6 +10240,9 @@ static ant_value_t object_has_own_key(ant_t *js, ant_value_t obj, property_key_v
   
   if (exotic) {
     if (key->index_like && typed_array_has_index(as_obj, key_str, key_len)) return mkval(kTypeBool, 1);
+    if (ptr && ptr->exotic_ops && ptr->exotic_ops->own_key_has &&
+        ptr->exotic_ops->own_key_has(js, as_obj, key_str, key_len))
+      return mkval(kTypeBool, 1);
     descriptor_entry_t *desc = lookup_descriptor(js, as_obj, key_str, key_len);
     return mkval(kTypeBool, (desc && (desc->has_getter || desc->has_setter)) ? 1 : 0);
   }
@@ -23141,6 +23179,20 @@ void js_set_getter(ant_value_t obj, js_getter_fn getter) {
   ant_exotic_ops_t *ops = obj_ensure_exotic_ops(ptr);
   if (!ops) return;
   ops->getter = getter;
+}
+
+void js_set_exotic_indexed(
+  ant_value_t obj, ant_exotic_own_keys_fn keys, ant_exotic_own_key_has_fn has
+) {
+  if (!is_object_type(obj)) return;
+  if (vtype(obj) != kTypeObject) obj = js_as_obj(obj);
+  ant_object_t *ptr = js_obj_ptr(obj);
+  if (!ptr) return;
+  ptr->flags.is_exotic = 1;
+  ant_exotic_ops_t *ops = obj_ensure_exotic_ops(ptr);
+  if (!ops) return;
+  ops->own_keys = keys;
+  ops->own_key_has = has;
 }
 
 void js_set_exotic_ops(ant_value_t obj, const ant_exotic_ops_t *ops) {

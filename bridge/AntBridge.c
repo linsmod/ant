@@ -3580,6 +3580,103 @@ int antb_class_define_attribute(AntbEngine* engine, AntbClass* klass, const char
     return 1;
 }
 
+/* The class catch-all entry (registered under the empty name): the collection
+ * getter that answers `length` and the numeric indexes. It has to be looked up
+ * directly, because an explicit "length" entry in the class table is a decline
+ * (the prototype accessor owns it, see antb_class_define_attribute). */
+static bool agb_class_catch_all(AntbClass* k, AntbGetterFn* fn,
+                                AntbSetterFn* setter, void** user) {
+  struct AntbClass* c;
+  int i;
+
+  for (c = k; c; c = c->parent) {
+    for (i = 0; i < c->propCount; i++) {
+      if (c->props[i].name[0] != '\0')
+        continue;
+      *fn     = c->props[i].getter;
+      *setter = c->props[i].setter;
+      *user   = c->props[i].user;
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Length of an indexed wrapper, answered the way a JS read of `length` would be
+ * (through the class catch-all). < 0 when the object is not dispatched. */
+static double agb_indexed_length(ant_t* js, ant_value_t obj) {
+  agb_getter_entry* entry = (agb_getter_entry*)js_get_native(obj, AGB_TAG_GETTER);
+  AntbValue self_v, out_v;
+  AntbGetterFn fn = NULL;
+  AntbSetterFn setter = NULL;
+  void* user = NULL;
+
+  if (!js || !entry || !entry->engine || !entry->klass)
+    return -1.0;
+  if (!agb_class_catch_all(entry->klass, &fn, &setter, &user) || !fn)
+    return -1.0;
+
+  self_v.js = js;
+  self_v.v  = obj;
+  out_v.js  = js;
+  out_v.v   = js_mkundef();
+
+  if (!fn(entry->engine, &self_v, "length", &out_v, user))
+    return -1.0;
+  if (vtype(out_v.v) != kTypeNumber)
+    return -1.0;
+  return js_to_number(js, out_v.v);
+}
+
+/* Own keys of an indexed object (a NodeList/HTMLCollection wrapper): 0..length-1. */
+static void agb_own_keys_indexed(ant_t* js, ant_value_t obj, ant_value_t arr,
+                                 ant_offset_t* out_idx) {
+  double len = agb_indexed_length(js, obj);
+  int i;
+
+  if (!js || !out_idx || !(len > 0.0))
+    return;
+  if (len > 1000000.0)
+    len = 1000000.0;
+
+  for (i = 0; i < (int)len; i++) {
+    char buf[24];
+    int n = snprintf(buf, sizeof(buf), "%d", i);
+
+    if (n <= 0)
+      break;
+    js_arr_set_index(js, arr, (*out_idx)++, js_mkstr(js, buf, (size_t)n));
+  }
+}
+
+/* Declares `obj`'s own keys as 0..length-1 (Object.keys / for-in / spread).
+ * Separate from the getter so the class dispatch keeps working. */
+/* hasOwnProperty("0") for an indexed wrapper: an all-digit key below length. */
+static bool agb_own_key_has_indexed(ant_t* js, ant_value_t obj, const char* key, size_t klen) {
+  double len;
+  size_t i;
+  unsigned long index = 0;
+
+  if (!js || !key || !klen || klen > 10)
+    return false;
+
+  for (i = 0; i < klen; i++) {
+    if (key[i] < '0' || key[i] > '9')
+      return false;
+    index = index * 10u + (unsigned long)(key[i] - '0');
+  }
+
+  len = agb_indexed_length(js, obj);
+  return index < (unsigned long)(len > 0.0 ? len : 0.0);
+}
+
+void antb_object_set_indexed_keys(AntbEngine* engine, AntbValue* obj) {
+  if (!engine || !engine->js || !obj)
+    return;
+
+  js_set_exotic_indexed(obj->v, agb_own_keys_indexed, agb_own_key_has_indexed);
+}
+
 void antb_class_install_properties(AntbEngine* engine, AntbClass* klass, AntbValue* instance)
 {
     agb_getter_entry* entry;
