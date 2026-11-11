@@ -2228,9 +2228,10 @@ const char *esm_frame_filename(ant_t *js, const char *path) {
 
 static ant_value_t esm_load_module(ant_t *js, esm_module_t *mod, ant_value_t require_module) {
   if (getenv("AGB_MODULE_DEBUG"))
-    fprintf(stderr, "[esmeval] %s loaded=%d loading=%d\n",
+    fprintf(stderr, "[esmeval] %s loaded=%d loading=%d js=%p realm=%p mod=%p\n",
             mod->resolved_path ? mod->resolved_path : "?",
-            (int)mod->is_loaded, (int)mod->is_loading);
+            (int)mod->is_loaded, (int)mod->is_loading,
+            (void*)js, (void*)js->realm, (void*)mod);
 
   if (mod->is_loaded) return mod->namespace_obj;
   if (mod->is_loading) return mod->namespace_obj;

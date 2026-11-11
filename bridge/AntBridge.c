@@ -2900,7 +2900,12 @@ static unsigned agbWrapperBucket(ant_t* js, void* realm, void* ptr, unsigned tag
     return (unsigned)(h % AGB_WRAPPER_HASH_SIZE);
 }
 
-AntbValue* antb_wrap_native_owner(AntbEngine* engine, void* ptr, unsigned tag, void* owner)
+/* `created` says whether this call made a new wrapper object (1) or returned the
+ * cached one (0). antb_wrap_native_as_owner must only set the interface prototype
+ * on a new wrapper: resetting it on every wrap destroyed the prototype a custom
+ * element upgrade/adoption installed (issues #23). */
+static AntbValue* agbWrapNativeOwner(AntbEngine* engine, void* ptr, unsigned tag,
+                                     void* owner, int* created)
 {
     int idx;
     void* realm;
@@ -2923,8 +2928,11 @@ AntbValue* antb_wrap_native_owner(AntbEngine* engine, void* ptr, unsigned tag, v
             agb_wrapper_entry* e = &g_wrappers[i - 1];
 
             if (e->used && e->js == engine->js && e->realm == realm &&
-                e->ptr == ptr && e->tag == tag)
+                e->ptr == ptr && e->tag == tag) {
+                if (created)
+                    *created = 0;
                 return alloc_value(engine->js, e->value);
+            }
             i = e->next;
         }
     }
@@ -2966,8 +2974,15 @@ AntbValue* antb_wrap_native_owner(AntbEngine* engine, void* ptr, unsigned tag, v
             g_wrapperHash[bucket] = idx + 1;
         }
 
+        if (created)
+            *created = 1;
         return alloc_value(engine->js, obj);
     }
+}
+
+AntbValue* antb_wrap_native_owner(AntbEngine* engine, void* ptr, unsigned tag, void* owner)
+{
+    return agbWrapNativeOwner(engine, ptr, tag, owner, NULL);
 }
 
 AntbValue* antb_wrap_native(AntbEngine* engine, void* ptr, unsigned tag)
@@ -3504,11 +3519,16 @@ AntbValue* antb_wrap_native_as_owner(AntbEngine* engine, AntbClass* klass,
     if (!engine || !engine->js || !klass || !ptr)
         return NULL;
 
-    v = antb_wrap_native_owner(engine, ptr, tag, owner);
+    int created = 0;
+
+    v = agbWrapNativeOwner(engine, ptr, tag, owner, &created);
     if (!v)
         return NULL;
 
-    js_set_proto(engine->js, v->v, klass->proto);
+    /* Only a fresh wrapper gets the interface prototype: a cached one may be a
+     * custom element instance whose prototype the upgrade installed. */
+    if (created)
+        js_set_proto(engine->js, v->v, klass->proto);
 
     /* one dispatching getter per instance for the class' properties; only on
      * first wrap (the cache may hand back an already prepared wrapper) */
