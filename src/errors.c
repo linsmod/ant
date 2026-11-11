@@ -403,6 +403,29 @@ ant_value_t js_create_error(ant_t *js, js_err_type_t err_type, ant_value_t props
     if (ant_err_snippet_on() && (strstr(mb, "length") || strstr(mb, "not a function") ||
                                       strstr(mb, "undefined") || strstr(mb, "prototype"))) {
       char sb[160];
+
+      /* Pages (core-js and friends) throw the same deliberate TypeErrors dozens of
+       * times during feature detection; the first three carry all the information.
+       * Anything past that is counted and dropped so a page-load log stays
+       * readable. */
+      {
+        static struct { char msg[96]; int count; } seen[64];
+        static int seenCount = 0;
+        int i, found = -1;
+
+        for (i = 0; i < seenCount; ++i) {
+          if (strcmp(seen[i].msg, mb) == 0) { found = i; break; }
+        }
+        if (found < 0 && seenCount < 64) {
+          found = seenCount++;
+          snprintf(seen[found].msg, sizeof(seen[found].msg), "%s", mb);
+          seen[found].count = 0;
+        }
+        if (found >= 0) {
+          if (++seen[found].count > 3)
+            goto snippet_done;
+        }
+      }
       const char* sn = "";
       if (site.src && site.off < site.src_len) {
         ant_offset_t from = site.off > 60 ? site.off - 60 : 0;
@@ -415,6 +438,8 @@ ant_value_t js_create_error(ant_t *js, js_err_type_t err_type, ant_value_t props
       fprintf(stderr, "[snippet] line=%u col=%u msg=%s | %s\n",
               site.line, site.col, mb, sn);
     }
+  snippet_done:
+    ;
   }
   /* stack capture removed: crashing when closer to stack limits */
 
