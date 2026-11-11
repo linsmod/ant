@@ -3670,6 +3670,23 @@ static bool agb_own_key_has_indexed(ant_t* js, ant_value_t obj, const char* key,
   return index < (unsigned long)(len > 0.0 ? len : 0.0);
 }
 
+void antb_object_set_proto(AntbValue* obj, const AntbValue* proto) {
+  if (!obj || !obj->js)
+    return;
+  js_set_proto(obj->js, obj->v, proto ? proto->v : js_mknull());
+}
+
+AntbValue* antb_object_get_proto(AntbEngine* engine, AntbValue* obj) {
+  if (!engine || !engine->js || !obj)
+    return NULL;
+  {
+    ant_value_t proto = js_get_proto(engine->js, obj->v);
+    if (!is_object_type(proto))
+      return NULL;
+    return alloc_value(engine->js, proto);
+  }
+}
+
 void antb_object_set_indexed_keys(AntbEngine* engine, AntbValue* obj) {
   if (!engine || !engine->js || !obj)
     return;
