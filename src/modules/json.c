@@ -654,7 +654,12 @@ static inline int key_matches(const char *a, size_t a_len, const char *b, size_t
 
 static inline ant_value_t json_snapshot_keys(ant_t *js, ant_value_t value) {
   if (!is_special_object(value)) return js_mkarr(js);
-  return js_for_in_keys(js, value);
+  /* JSON.stringify / the reviver walk use EnumerableOwnPropertyNames: OWN
+   * enumerable string keys only. for-in also walks the prototype chain, which
+   * made a host object with enumerable prototype accessors (a DOM node's
+   * `style` -> style.__agbElement -> node) look circular to JSON.stringify.
+   * Chrome serializes such an object as {} (no own keys). */
+  return js_own_property_keys(js, value, false, true);
 }
 
 static int is_key_in_replacer_arr(ant_t *js, json_cycle_ctx *ctx, const char *key, size_t key_len) {

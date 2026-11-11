@@ -268,6 +268,7 @@ export function targets() {
     'test_jit_unreachable_code.cjs',
     'test_json_error_boundaries.cjs',
     'test_json_lone_surrogates.cjs',
+    'test_json_own_keys.cjs',
     'test_inspector_host_header.cjs',
     'test_lock_error_boundaries.cjs',
     'test_map_get_template_intrinsic.cjs',
