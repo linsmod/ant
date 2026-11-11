@@ -370,6 +370,18 @@ exotic_index_get_test = executable(
   build_by_default: false
 )
 test('exotic-index-get', exotic_index_get_test, timeout: 120)
+# js_construct_value(): run a host class' constructor (Reflect.construct steps).
+# The DOM bridge uses it for custom element construction, where the base class is
+# the host's HTMLElement and the instance must come out with its fields set.
+construct_value_test = executable(
+  'test-construct-value',
+  files('tests/test_construct_value.c'),
+  include_directories: [include, include_directories('bridge')],
+  dependencies: libant_dep,
+  c_args: ['-std=gnu23', '-UNDEBUG'],
+  build_by_default: false
+)
+test('construct-value', construct_value_test, timeout: 120)
 
 # The host abort path runs from another thread. Atomics.wait() without a timeout
 # must observe it (a plain condvar wait blocked forever), and the engine table

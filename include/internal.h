@@ -244,6 +244,7 @@ ant_value_t js_to_numeric(ant_t *js, ant_value_t arg);
 ant_value_t js_define_own_prop(ant_t *js, ant_value_t obj, const char *key, size_t klen, ant_value_t v);
 ant_value_t js_instance_proto_from_new_target(ant_t *js, ant_value_t fallback_proto, ant_value_t new_target);
 ant_value_t js_construct_native(ant_t *js, ant_cfunc_t ctor, ant_value_t *args, int nargs);
+ant_value_t js_construct_value(ant_t *js, ant_value_t ctor, ant_value_t *args, int argc);
 
 ant_value_t js_get_module_import_binding(ant_t *js);
 ant_value_t js_builtin_import(ant_params_t);

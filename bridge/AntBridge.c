@@ -17,6 +17,12 @@
 #include "realm.h"      /* ant_realm_create / enter / collect */
 #include "errors.h"   /* js_print_stack_trace_vm */
 #include "cfunc.h"     /* js_mkfun_dyn */
+
+/* Custom element construction helpers and the ant_t* -> engine lookup that the
+ * shared interface constructor needs (issues #18/#22). */
+static void agbCEngineAdd(AntbEngine* engine);
+static void agbCEngineRemove(AntbEngine* engine);
+static AntbEngine* agbCEngineForJs(ant_t* js);
 #include "descriptors.h" /* js_set_accessor_desc */
 #include "reactor.h"   /* ant_uv_run, js_poll_events */
 #include "runtime.h"
@@ -99,6 +105,8 @@ struct AntbFilename {
 
 struct AntbEngine {
     ant_t* js;
+    /* host hook that makes interface constructors callable (custom elements) */
+    AntbConstructFn construct;
     char   err[512];
     /* Owned copies of every filename ever set. The engine hands the current
      * pointer to compiled functions (fn->debug->filename), so an old copy must
@@ -218,6 +226,8 @@ AntbEngine* antb_engine_create(const void* stack_anchor)
     engines_lock();
     if (g_engineCount < (int)(sizeof(g_engines) / sizeof(g_engines[0])))
         g_engines[g_engineCount++] = e;
+
+    agbCEngineAdd(e);
     engines_unlock();
 
     return e;
@@ -227,6 +237,8 @@ void antb_engine_destroy(AntbEngine* engine)
 {
     if (!engine)
         return;
+
+    agbCEngineRemove(engine);
 
     if (g_lastEngine == engine)
         g_lastEngine = NULL;
@@ -2963,6 +2975,97 @@ AntbValue* antb_wrap_native(AntbEngine* engine, void* ptr, unsigned tag)
     return antb_wrap_native_owner(engine, ptr, tag, NULL);
 }
 
+void antb_set_construct_hook(AntbEngine* engine, AntbConstructFn fn)
+{
+    if (!engine)
+        return;
+    engine->construct = fn;
+}
+
+AntbValue* antb_construct(AntbEngine* engine, const AntbValue* ctor,
+                          AntbValue** args, int argc)
+{
+    ant_value_t result;
+
+    if (!engine || !engine->js || !ctor)
+        return NULL;
+
+    result = js_construct_value(engine->js, ctor->v,
+                                args ? (ant_value_t*)args : NULL, argc);
+    if (is_err(result))
+        return NULL;                      /* the host falls back to a plain upgrade */
+    return alloc_value(engine->js, result);
+}
+
+/* Registers `obj` as the wrapper of (ptr, tag) in the current realm: the object
+ * keeps its own prototype (the user class) and gains the native tag plus the
+ * element class' property dispatch. An existing entry for the same node (the
+ * parser may have wrapped it before an upgrade) is repointed at `obj`. */
+int antb_object_adopt_native(AntbEngine* engine, AntbValue* obj, AntbClass* klass,
+                             void* ptr, unsigned tag, void* owner)
+{
+    void* realm;
+    unsigned bucket;
+    int i;
+
+    if (!engine || !engine->js || !obj || !ptr || !klass)
+        return 0;
+
+    realm = (void*)engine->js->realm;
+    bucket = agbWrapperBucket(engine->js, realm, ptr, tag);
+
+    for (i = g_wrapperHash[bucket]; i; i = g_wrappers[i - 1].next) {
+        agb_wrapper_entry* e = &g_wrappers[i - 1];
+
+        if (!e->used || e->js != engine->js || e->realm != realm ||
+            e->ptr != ptr || e->tag != tag)
+            continue;
+
+        e->value = obj->v;
+        e->owner = owner;
+        js_set_native(obj->v, ptr, (uint32_t)tag);
+        gc_pin_permanent(engine->js, obj->v);
+        if (!js_get_native(obj->v, AGB_TAG_GETTER))
+            antb_class_install_properties(engine, klass, obj);
+        return 1;
+    }
+
+    {
+        int idx;
+
+        if (g_wrapper_free) {
+            idx = g_wrapper_free - 1;
+            g_wrapper_free = g_wrappers[idx].freeNext;
+        } else {
+            if (g_wrapper_count >= AGB_MAX_WRAPPERS)
+                return 0;
+            idx = g_wrapper_count++;
+        }
+
+        {
+            agb_wrapper_entry* e = &g_wrappers[idx];
+
+            e->js    = engine->js;
+            e->realm = realm;
+            e->ptr   = ptr;
+            e->tag   = tag;
+            e->owner = owner;
+            e->value = obj->v;
+            e->used  = 1;
+            e->freeNext = 0;
+
+            js_set_native(obj->v, ptr, (uint32_t)tag);
+            gc_pin_permanent(engine->js, obj->v);
+            if (!js_get_native(obj->v, AGB_TAG_GETTER))
+                antb_class_install_properties(engine, klass, obj);
+
+            e->next = g_wrapperHash[bucket];
+            g_wrapperHash[bucket] = idx + 1;
+        }
+        return 1;
+    }
+}
+
 AntbValue* antb_retain(const AntbValue* value)
 {
     AntbValue* out;
@@ -3023,6 +3126,33 @@ struct AntbClass {
 
 static struct AntbClass* g_classes = NULL;
 
+/* ant_t* -> engine, for agb_iface_ctor (it only receives the VM handle). Engines
+ * are few (one per view or renderer process), so a fixed table is enough; entries
+ * are removed in antb_engine_destroy. */
+static AntbEngine* g_cEngines[64];
+
+static void agbCEngineAdd(AntbEngine* engine) {
+    int i;
+
+    for (i = 0; i < 64; i++)
+        if (!g_cEngines[i]) { g_cEngines[i] = engine; return; }
+}
+
+static void agbCEngineRemove(AntbEngine* engine) {
+    int i;
+
+    for (i = 0; i < 64; i++)
+        if (g_cEngines[i] == engine) g_cEngines[i] = NULL;
+}
+
+static AntbEngine* agbCEngineForJs(ant_t* js) {
+    int i;
+
+    for (i = 0; i < 64; i++)
+        if (g_cEngines[i] && g_cEngines[i]->js == js) return g_cEngines[i];
+    return NULL;
+}
+
 AntbClass* antb_class_create(AntbEngine* engine, const char* name)
 {
     struct AntbClass* k;
@@ -3072,13 +3202,30 @@ static void agbReleaseEngineClasses(AntbEngine* engine)
 
 /* --- interfaces (DOM bindings) ------------------------------------------- */
 
-/* Every DOM interface constructor is non-constructible: WebIDL says
- * `new HTMLElement()` throws a TypeError, only the host can create one. */
+/* Every DOM interface constructor is non-constructible by default: WebIDL says
+ * `new HTMLElement()` throws a TypeError, only the host can create one. A custom
+ * element class derives from HTMLElement, so its super() call lands here with
+ * new.target = the user class; the host hook turns that into a real element
+ * (issues #18/#22). Declining keeps the WebIDL error. */
 static ant_value_t agb_iface_ctor(ant_params_t)
 {
+    AntbEngine* engine = agbCEngineForJs(js);
+
+    if (engine && engine->construct && is_object_type(call_new_target)) {
+        AntbValue nt_v;
+        AntbValue out_v;
+
+        nt_v.js = js;
+        nt_v.v  = call_new_target;
+        out_v.js = js;
+        out_v.v  = js_mkundef();
+
+        if (engine->construct(engine, &nt_v, args, nargs, &out_v))
+            return out_v.v;
+    }
+
     (void)args;
     (void)nargs;
-    (void)call_new_target;
     return js_mkerr_typed(js, JS_ERR_TYPE, "Illegal constructor");
 }
 

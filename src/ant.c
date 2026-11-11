@@ -4041,6 +4041,29 @@ ant_value_t js_instance_proto_from_new_target(ant_t *js, ant_value_t fallback_pr
 ant_value_t js_construct_native(ant_t *js, ant_cfunc_t ctor, ant_value_t *args, int nargs) {
   return sv_invoke_native(js, ctor, args, nargs, js_true);
 }
+/* Calls `ctor` as a constructor and returns the resulting object, following the
+ * same steps Reflect.construct() takes (prototype from the constructor, `this`
+ * created there, a returned object wins). The DOM bridge needs this to run a
+ * custom element's constructor when the host creates or upgrades an element. */
+ant_value_t js_construct_value(ant_t *js, ant_value_t ctor, ant_value_t *args, int argc) {
+  if (!js_is_constructor(ctor))
+    return js_mkerr_typed(js, JS_ERR_TYPE, "value is not a constructor");
+
+  ant_value_t effective = ctor;
+  ant_value_t proto = sv_prepare_construct_meta(js, ctor, ctor, &effective);
+  if (is_err(proto)) return proto;
+
+  ant_value_t obj = Ant_Object_CreateBare(js);
+  if (!is_object_type(obj)) return js_mkerr_typed(js, JS_ERR_TYPE, "could not allocate object");
+  if (is_object_type(proto)) js_set_proto_init(obj, proto);
+
+  ant_value_t this_out = obj;
+  ant_value_t result = sv_vm_call(js->vm, js, ctor, obj, args, argc, &this_out, effective);
+
+  if (!is_err(result) && !is_object_type(result))
+    result = is_object_type(this_out) ? this_out : obj;
+  return result;
+}
 
 bool proto_chain_contains(ant_t *js, ant_value_t obj, ant_value_t proto_target) {
   if (!is_object_type(obj) || !is_object_type(proto_target)) return false;
