@@ -9846,6 +9846,13 @@ static ant_value_t builtin_object_getPrototypeOf(ant_params_t) {
     if (is_proxy(obj)) return proxy_get_prototype_of(js, obj);
     return get_proto(js, obj);
   }
+
+  /* ES2015 19.1.2.9: undefined/null are not objects. Returning null here hid the
+   * real cause in page code that read a property of a missing object (GitHub's
+   * turbo-frame.delegate) and reported "reading 'x' of null" two frames later. */
+  if (t == kTypeUndefined || t == kTypeNull)
+    return js_mkerr_typed(js, JS_ERR_TYPE,
+                          "Object.getPrototypeOf called on null or undefined");
   
   return js_mknull();
 }
