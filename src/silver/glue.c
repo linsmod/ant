@@ -1819,13 +1819,23 @@ static ant_value_t jit_put_elem(ant_t *js, ant_value_t obj, ant_value_t key, ant
         ant_offset_t klen = 0;
         const char* kb = (const char*)(uintptr_t)vstr(js, key_jv, &klen);
 
-        if (kb && klen > 0) {
+        /* No bytes means materialising a rope key failed (OOM). Falling
+         * through used to hand setprop an unconverted/error value, which hashed
+         * a garbage pointer in hash_key (163 adtracker, R193). */
+        if (!kb) {
+          result = js_mkerr(js, "oom");
+          goto done;
+        }
+
+        {
           ant_value_t flat = js_mkstr(js, kb, (size_t)klen);
 
-          if (!is_err(flat)) {
-            GC_ROOT_PIN(js, flat);
-            key_jv = flat;
+          if (is_err(flat)) {
+            result = flat;
+            goto done;
           }
+          GC_ROOT_PIN(js, flat);
+          key_jv = flat;
         }
       }
 

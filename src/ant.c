@@ -1846,10 +1846,20 @@ ant_value_t str_materialize(ant_t *js, ant_value_t value) {
 ant_offset_t vstr(ant_t *js, ant_value_t value, ant_offset_t *len) {
   if (str_is_heap_rope(value) || str_is_heap_builder(value)) {
     ant_value_t flat = str_materialize(js, value);
-    assert(!is_err(flat));
+    /* Materialisation allocates: it can fail under OOM (163's adtracker
+     * concatenates very long property keys). The old assert is compiled out in
+     * release, so a failed materialisation travelled on as an *error value* and
+     * assert_flat_string_len() read the error payload as a flat-string header -
+     * a garbage pointer/length that hash_key then read (R193). Report "no
+     * bytes" instead; callers that cannot continue must check for NULL. */
+    if (is_err(flat)) {
+      if (len)
+        *len = 0;
+      return 0;
+    }
     value = flat;
   }
-  
+
   const char *ptr = NULL;
   ant_offset_t slen = assert_flat_string_len(value, &ptr);
   if (len) *len = slen;
