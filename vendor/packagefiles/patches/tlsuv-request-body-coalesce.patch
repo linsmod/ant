@@ -1,0 +1,86 @@
+diff --git a/src/http.c b/src/http.c
+index b6066cb..965816e 100644
+--- a/src/http.c
++++ b/src/http.c
+@@ -609,6 +609,17 @@ static void clt_write(tlsuv_http_t *clt, uv_buf_t *buf, void(*cb)(int,void*), vo
+     }
+ }
+ 
++// 可合并进请求头一次写出的 body 长度；带逐块回调的 body 仍走 send_body，
++// 以便调用方在每块写完后收到通知。
++static size_t coalescible_body_len(tlsuv_http_req_t *req) {
++    if (!req || req->req_chunked || req->req_body == NULL) return 0;
++    size_t total = 0;
++    for (struct body_chunk_s *chunk = req->req_body; chunk != NULL; chunk = chunk->next) {
++        if (chunk->cb != NULL) return 0;
++        total += chunk->len;
++    }
++    return total;
++}
+ 
+ static void send_body(tlsuv_http_req_t *req) {
+     tlsuv_http_t *c = req->client;
+@@ -747,8 +758,10 @@ static void process_requests(uv_idle_t *ar) {
+             CLT_LOG(VERB, "sending request[%s] headers", c->active->path);
+             start_req_timer(c);
+             uv_buf_t req;
+-            req.base = tlsuv__malloc(8196);
+-            ssize_t header_len = http_req_write(c->active, req.base, 8196);
++            size_t body_len = coalescible_body_len(c->active);
++            size_t buf_len = 8196 + body_len;
++            req.base = tlsuv__malloc(buf_len);
++            ssize_t header_len = http_req_write(c->active, req.base, buf_len);
+             if (header_len == UV_ENOMEM) {
+                 tlsuv__free(req.base);
+                 fail_active_request(c, (int)header_len, "request header too big");
+@@ -758,7 +771,9 @@ static void process_requests(uv_idle_t *ar) {
+                 req.len = header_len;
+                 CLT_LOG(TRACE, "writing request >>> %.*s", (int) req.len, req.base);
+                 clt_write(c, &req, req_write_cb, req.base);
+-                c->active->state = headers_sent;
++                // http_req_write 可能已经把就绪的 body 拼进同一个缓冲区，
++                // 此时不能再把状态改回头部已发送。
++                if (c->active->state < headers_sent) c->active->state = headers_sent;
+             }
+         }
+ 
+diff --git a/src/http_req.c b/src/http_req.c
+index e275ab7..2094516 100644
+--- a/src/http_req.c
++++ b/src/http_req.c
+@@ -314,6 +314,35 @@ l += a_size;\
+     }
+ 
+     CHECK_APPEND(len, snprintf(buf + len, maxlen - len, "\r\n"));
++
++    // 请求头写完后，如果请求体已经完整就绪且没有逐块完成回调，就直接拼在头
++    // 后面一次写出。分两次 write 时，某些服务端（例如收到头就回 200 并 close
++    // 的简单 HTTP 服务）会在请求体尚未被读取时关闭连接，Windows 下客户端只能
++    // 看到 ECONNRESET，即使响应已经发出。
++    if (!req->req_chunked && req->req_body != NULL) {
++        size_t body_len = 0;
++        bool coalescible = true;
++        for (struct body_chunk_s *chunk = req->req_body; chunk != NULL; chunk = chunk->next) {
++            if (chunk->cb != NULL) {
++                coalescible = false;
++                break;
++            }
++            body_len += chunk->len;
++        }
++        if (coalescible && body_len > 0 && body_len <= maxlen - len) {
++            while (req->req_body != NULL) {
++                struct body_chunk_s *chunk = req->req_body;
++                req->req_body = chunk->next;
++                if (chunk->len > 0) {
++                    memcpy(buf + len, chunk->chunk, chunk->len);
++                    len += chunk->len;
++                }
++                req->body_sent_size += chunk->len;
++                tlsuv__free(chunk);
++            }
++            req->state = body_sent;
++        }
++    }
+     return (ssize_t)len;
+ }
+ 
