@@ -1,0 +1,242 @@
+diff --git a/src/connector.c b/src/connector.c
+index 49c2942..e9d5c3d 100644
+--- a/src/connector.c
++++ b/src/connector.c
+@@ -16,6 +16,9 @@
+ 
+ #include <stdlib.h>
+ #include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++#include <ctype.h>
+ 
+ #include "util.h"
+ #include "um_debug.h"
+@@ -495,6 +498,212 @@ struct proxy_connect_req {
+     int err;
+ };
+ 
++/* ---------- NO_PROXY / loopback bypass ---------- */
++
++static char *env_dup(const char *name) {
++    size_t len = 256;
++    char *value = tlsuv__malloc(len);
++    if (!value) return NULL;
++    int rc = uv_os_getenv(name, value, &len);
++    if (rc == UV_ENOBUFS) {
++        char *bigger = tlsuv__malloc(len);
++        if (!bigger) {
++            tlsuv__free(value);
++            return NULL;
++        }
++        tlsuv__free(value);
++        value = bigger;
++        rc = uv_os_getenv(name, value, &len);
++    }
++    if (rc != 0) {
++        tlsuv__free(value);
++        return NULL;
++    }
++    return value;
++}
++
++static bool span_eq_ci(const char *a, const char *b, size_t len) {
++    for (size_t i = 0; i < len; i++) {
++        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
++    }
++    return true;
++}
++
++static void strip_brackets(const char *s, size_t len, const char **out, size_t *out_len) {
++    if (len >= 2 && s[0] == '[' && s[len - 1] == ']') {
++        *out = s + 1;
++        *out_len = len - 2;
++    } else {
++        *out = s;
++        *out_len = len;
++    }
++}
++
++static bool parse_ipv4(const char *s, size_t len, uint32_t *out) {
++    int parts[4] = {0, 0, 0, 0};
++    int index = 0;
++    int digits = 0;
++    for (size_t i = 0; i < len; i++) {
++        if (s[i] == '.') {
++            if (digits == 0 || index >= 3) return false;
++            index++;
++            digits = 0;
++        } else if (s[i] >= '0' && s[i] <= '9') {
++            parts[index] = parts[index] * 10 + (s[i] - '0');
++            if (parts[index] > 255) return false;
++            digits = 1;
++        } else {
++            return false;
++        }
++    }
++    if (index != 3 || digits == 0) return false;
++    *out = ((uint32_t)parts[0] << 24) | ((uint32_t)parts[1] << 16) |
++           ((uint32_t)parts[2] << 8) | (uint32_t)parts[3];
++    return true;
++}
++
++static bool ipv4_cidr_match(const char *host, const char *entry, size_t len) {
++    const char *slash = memchr(entry, '/', len);
++    if (!slash) return false;
++
++    uint32_t network = 0;
++    if (!parse_ipv4(entry, (size_t)(slash - entry), &network)) return false;
++
++    int bits = 0;
++    for (const char *p = slash + 1; p < entry + len; p++) {
++        if (*p < '0' || *p > '9') return false;
++        bits = bits * 10 + (*p - '0');
++        if (bits > 32) return false;
++    }
++
++    uint32_t address = 0;
++    if (!parse_ipv4(host, strlen(host), &address)) return false;
++
++    uint32_t mask = bits == 0 ? 0 : (0xFFFFFFFFu << (32 - bits));
++    return (address & mask) == (network & mask);
++}
++
++static bool no_proxy_entry_matches(const char *host, const char *port,
++                                   const char *entry, size_t len) {
++    if (!host || !entry || len == 0) return false;
++    if (len == 1 && entry[0] == '*') return true;
++
++    const char *host_part = entry;
++    size_t host_len = len;
++    const char *entry_port = NULL;
++    size_t entry_port_len = 0;
++
++    if (entry[0] == '[') {
++        const char *close = memchr(entry, ']', len);
++        if (close) {
++            host_part = entry;
++            host_len = (size_t)(close - entry) + 1;
++            if (close + 1 < entry + len && close[1] == ':') {
++                entry_port = close + 2;
++                entry_port_len = (size_t)((entry + len) - entry_port);
++            }
++        }
++    } else {
++        int colons = 0;
++        const char *last = NULL;
++        for (size_t i = 0; i < len; i++) {
++            if (entry[i] == ':') {
++                colons++;
++                last = entry + i;
++            }
++        }
++        // 单个冒号视为 host:port；多个冒号按裸 IPv6 地址处理。
++        if (colons == 1) {
++            host_len = (size_t)(last - entry);
++            entry_port = last + 1;
++            entry_port_len = (size_t)((entry + len) - entry_port);
++        }
++    }
++
++    if (entry_port && entry_port_len > 0) {
++        size_t port_len = strlen(port);
++        if (port_len != entry_port_len || !span_eq_ci(port, entry_port, entry_port_len)) {
++            return false;
++        }
++    }
++
++    const char *entry_host = NULL;
++    size_t entry_host_len = 0;
++    strip_brackets(host_part, host_len, &entry_host, &entry_host_len);
++    const char *plain_host = NULL;
++    size_t plain_host_len = 0;
++    strip_brackets(host, strlen(host), &plain_host, &plain_host_len);
++
++    if (ipv4_cidr_match(plain_host, entry_host, entry_host_len)) return true;
++
++    if (entry_host_len > 0 &&
++        (entry_host[0] == '.' || (entry_host_len > 1 && entry_host[0] == '*' && entry_host[1] == '.'))) {
++        size_t offset = entry_host[0] == '.' ? 1 : 2;
++        entry_host += offset;
++        entry_host_len -= offset;
++        if (plain_host_len == entry_host_len && span_eq_ci(plain_host, entry_host, entry_host_len)) {
++            return true;
++        }
++        return plain_host_len > entry_host_len &&
++               plain_host[plain_host_len - entry_host_len - 1] == '.' &&
++               span_eq_ci(plain_host + plain_host_len - entry_host_len, entry_host, entry_host_len);
++    }
++
++    if (plain_host_len == entry_host_len && span_eq_ci(plain_host, entry_host, entry_host_len)) {
++        return true;
++    }
++    return plain_host_len > entry_host_len &&
++           plain_host[plain_host_len - entry_host_len - 1] == '.' &&
++           span_eq_ci(plain_host + plain_host_len - entry_host_len, entry_host, entry_host_len);
++}
++
++static bool env_no_proxy_matches(const char *host, const char *port) {
++    char *value = env_dup("NO_PROXY");
++    if (!value) value = env_dup("no_proxy");
++    if (!value) return false;
++
++    bool matched = false;
++    char *p = value;
++    while (*p) {
++        while (*p && (*p == ',' || isspace((unsigned char)*p))) p++;
++        if (!*p) break;
++        char *start = p;
++        while (*p && *p != ',' && !isspace((unsigned char)*p)) p++;
++        if (no_proxy_entry_matches(host, port, start, (size_t)(p - start))) {
++            matched = true;
++            break;
++        }
++    }
++    tlsuv__free(value);
++    return matched;
++}
++
++static bool is_loopback_host(const char *host) {
++    if (!host) return false;
++    const char *plain = NULL;
++    size_t len = 0;
++    strip_brackets(host, strlen(host), &plain, &len);
++    if (len == 9 && span_eq_ci(plain, "localhost", 9)) return true;
++    uint32_t address = 0;
++    if (parse_ipv4(plain, len, &address)) return (address >> 24) == 127;
++    return len == 3 && memcmp(plain, "::1", 3) == 0;
++}
++
++static bool should_bypass_proxy(const char *host, const char *port) {
++    // 本机地址永远直连；其余按 NO_PROXY / no_proxy 配置。
++    if (is_loopback_host(host)) return true;
++    return env_no_proxy_matches(host, port);
++}
++
++static void on_bypass_connect(uv_os_sock_t sock, int status, void *req) {
++    struct proxy_connect_req *r = (struct proxy_connect_req *)req;
++    r->conn_req = NULL;
++    if (r->cb) r->cb(sock, status, r->data);
++    tlsuv__free(r->port);
++    tlsuv__free(r->host);
++    tlsuv__free(r);
++}
++
+ static void proxy_work(uv_work_t *wr) {
+     volatile struct proxy_connect_req *r = container_of(wr, struct proxy_connect_req, work);
+ 
+@@ -609,6 +818,14 @@ tlsuv_connector_req proxy_connect(uv_loop_t *loop, const tlsuv_connector_t *self
+     r->host = tlsuv__strdup(host);
+     r->port = tlsuv__strdup(port);
+     r->work.loop = loop;
++
++    // 本机地址和 NO_PROXY 命中的目标直连，不经过代理。
++    if (should_bypass_proxy(host, port)) {
++        UM_LOG(VERB, "bypassing HTTP proxy for %s:%s", host, port);
++        r->conn_req = direct_connect(loop, &direct_connector, host, port, source_addr, on_bypass_connect, r);
++        return r;
++    }
++
+     // `source_addr` binds the connection to the proxy itself; the proxy's own connection to
+     // `host` is made on the proxy server and is not something this process can bind.
+     r->conn_req = direct_connect(loop, &direct_connector, proxy->host, proxy->port, source_addr, on_proxy_connect, r);
