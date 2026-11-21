@@ -714,7 +714,9 @@ double antb_to_number(const AntbValue* value)
 
 int antb_is_function(const AntbValue* value)
 {
-    return value && value->js && vtype(value->v) == kTypeFunction;
+    /* cfunc values (js_mkfun_dyn) are callable objects, not kTypeFunction:
+     * callable-ness has to go through Ant's own predicate. */
+    return value && value->js && is_callable(value->v);
 }
 
 int antb_is_string(const AntbValue* value)
@@ -1122,6 +1124,42 @@ AntbValue* antb_take_thrown(AntbEngine* engine)
 
     out = alloc_value(engine->js, v);
     return out;
+}
+
+int antb_has_pending_exception(AntbEngine* engine)
+{
+    return engine && engine->has_pending_thrown ? 1 : 0;
+}
+
+void antb_rethrow(AntbEngine* engine)
+{
+    ant_value_t v;
+    ant_value_t marker;
+
+    if (!engine || !engine->js || !engine->has_pending_thrown)
+        return;
+
+    v = engine->pending_thrown;
+    engine->has_pending_thrown = 0;
+    engine->pending_thrown     = 0;
+    gc_unpin_permanent(engine->js, v);
+
+    if (engine->throw_pending)
+        gc_unpin_permanent(engine->js, engine->thrown);
+    marker = js_throw(engine->js, v);
+    engine->thrown        = marker;
+    engine->throw_pending = 1;
+    gc_pin_permanent(engine->js, marker);
+}
+
+unsigned antb_native_tag(const AntbValue* value)
+{
+    ant_object_t* obj;
+
+    if (!value || !value->js || !is_object_type(value->v))
+        return 0;
+    obj = js_obj_ptr(value->v);
+    return obj ? obj->native_tag : 0;
 }
 
 AntbValue* antb_make_object(AntbEngine* engine)
@@ -2981,13 +3019,24 @@ static void agbReleaseEngineMethods(AntbEngine* engine)
 /* Allocates a trampoline slot and returns a standalone function value bound to
  * (fn, user). Used both by antb_define_method (installed on an object) and
  * antb_make_function (returned to the host as a value). Returns 0 on failure. */
-static ant_value_t agbNewFunctionValue(AntbEngine* engine, const char* name,
-                                       AntbNativeFn fn, void* user)
+/* One record per host constructor: js_mkfun_meta() interns its argument by
+ * address and keeps the pointer, so the meta (and its name) must live on. */
+typedef struct agb_ctor_meta {
+    ant_cfunc_meta_t meta;
+    char name[64];
+    struct agb_ctor_meta* next;
+} agb_ctor_meta;
+
+static ant_value_t agbNewFunctionValueEx(AntbEngine* engine, const char* name,
+                                         AntbNativeFn fn, void* user, int* slot_out)
 {
     agb_method_entry* e;
     ant_value_t f;
     int slot = -1;
     int i;
+
+    if (slot_out)
+        *slot_out = -1;
 
     if (!engine || !engine->js || !name || !fn)
         return 0;
@@ -3015,9 +3064,18 @@ static ant_value_t agbNewFunctionValue(AntbEngine* engine, const char* name,
     strncpy(e->name, name, sizeof(e->name) - 1);
     e->name[sizeof(e->name) - 1] = '\0';
 
+    if (slot_out)
+        *slot_out = slot;
+
     /* js_set_function_name needs a real object; T_CFUNC rejects it */
     f = js_mkfun_dyn(g_tramps[slot]);
     return f;
+}
+
+static ant_value_t agbNewFunctionValue(AntbEngine* engine, const char* name,
+                                       AntbNativeFn fn, void* user)
+{
+    return agbNewFunctionValueEx(engine, name, fn, user, NULL);
 }
 
 void antb_define_method(AntbEngine* engine, AntbValue* obj, const char* name,
@@ -3041,6 +3099,42 @@ AntbValue* antb_make_function(AntbEngine* engine, const char* name,
     ant_value_t f = agbNewFunctionValue(engine, name ? name : "", fn, user);
 
     if (!f)
+        return NULL;
+    return alloc_value(engine->js, f);
+}
+
+AntbValue* antb_make_constructor(AntbEngine* engine, const char* name,
+                                 AntbNativeFn fn, void* user)
+{
+    static agb_ctor_meta* metas = NULL;
+    agb_ctor_meta* m;
+    ant_value_t f;
+    int slot = -1;
+
+    if (!engine || !engine->js || !fn)
+        return NULL;
+
+    f = agbNewFunctionValueEx(engine, name ? name : "", fn, user, &slot);
+    if (!f || slot < 0 || is_err(f))
+        return NULL;
+
+    /* `new f()` is rejected unless the engine knows f is a constructor
+     * (CFUNC_IS_CONSTRUCTOR), and js_make_ctor_cfunc() insists on a named
+     * cfunc. The meta is interned by address, so it has to outlive the engine;
+     * one small record per host constructor is acceptable. */
+    m = (agb_ctor_meta*)calloc(1, sizeof(*m));
+    if (!m)
+        return NULL;
+    m->meta.fn    = g_tramps[slot];
+    m->meta.name  = m->name;
+    m->meta.length = 0;
+    m->meta.flags = CFUNC_IS_CONSTRUCTOR;
+    strncpy(m->name, name ? name : "", sizeof(m->name) - 1);
+    m->next = metas;
+    metas = m;
+
+    f = js_mkfun_meta(&m->meta);
+    if (is_err(f))
         return NULL;
     return alloc_value(engine->js, f);
 }
@@ -4616,7 +4710,7 @@ static void agb_object_finalizer(ant_t* js, ant_object_t* obj)
     if (!u)
         return;
 
-    js_set_native(v, NULL, AGB_TAG_FINAL);
+    /* The object is already being freed: do not touch its native slots. */
     if (u->fn)
         u->fn(u->user);
     free(u);

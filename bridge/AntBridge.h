@@ -515,6 +515,18 @@ AGB_API void antb_throw_out_of_memory(AntbEngine* engine);
  * (NULL when nothing is pending). Transfers ownership to the caller. */
 AGB_API AntbValue* antb_take_thrown(AntbEngine* engine);
 
+/* 1 when antb_take_thrown would return a value. */
+AGB_API int antb_has_pending_exception(AntbEngine* engine);
+
+/* Raises the value recorded by the last failed call, so a callback that only
+ * forwards the failure (returned an exception marker) still unwinds the JS
+ * frame that called it. No-op when nothing is pending. */
+AGB_API void antb_rethrow(AntbEngine* engine);
+
+/* Native tag currently attached to `obj` (0 when none). Hosts that store their
+ * own per-class tags need it to update the pointer without knowing the tag. */
+AGB_API unsigned antb_native_tag(const AntbValue* value);
+
 /* ---- host compat: properties from values -------------------------------- */
 /* Property flags for antb_define_value / antb_define_getset. */
 #define ANTB_PROP_ENUMERABLE    1u
@@ -524,6 +536,12 @@ AGB_API AntbValue* antb_take_thrown(AntbEngine* engine);
 /* A standalone JS function value (not installed on any object). */
 AGB_API AntbValue* antb_make_function(AntbEngine* engine, const char* name,
                                       AntbNativeFn fn, void* user);
+
+/* Same, but usable with `new`: Ant marks the value as a constructor (a plain
+ * function value is rejected by the VM with "not a constructor"). `fn` runs
+ * with `new`'s this; returning an object from it replaces the instance. */
+AGB_API AntbValue* antb_make_constructor(AntbEngine* engine, const char* name,
+                                         AntbNativeFn fn, void* user);
 
 /* obj.name = value, with the given flags. */
 AGB_API void antb_define_value(AntbEngine* engine, AntbValue* obj, const char* name,
