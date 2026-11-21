@@ -11,6 +11,7 @@ static int ant_err_snippet_on(void)
 }
 #include <string.h>
 #include <stdarg.h>
+#include <errno.h>
 
 #include "errors.h"
 #include "cfunc.h"
@@ -333,11 +334,16 @@ static ant_value_t CreateFormattedErrorValue(
 
   va_list copy;
 
+  /* Some libcs (notably zig's mingw target) return 0 instead of a negative
+   * value when a wide conversion fails, and report the failure via errno only.
+   * Treat EILSEQ as a formatting failure so an unencodable %lc does not turn
+   * into an empty-message error. */
+  errno = 0;
   va_copy(copy, args);
   int length = vsnprintf(local, sizeof(local), fmt, copy);
   va_end(copy);
 
-  if (length < 0) goto format_failed;
+  if (length < 0 || errno == EILSEQ) goto format_failed;
 
   if ((size_t)length >= sizeof(local)) {
     size_t capacity = (size_t)length + 1;
@@ -349,11 +355,12 @@ static ant_value_t CreateFormattedErrorValue(
       return failure;
     }
 
+    errno = 0;
     va_copy(copy, args);
     int written = vsnprintf(message, capacity, fmt, copy);
     va_end(copy);
 
-    if (written < 0 || (size_t)written >= capacity) {
+    if (written < 0 || (size_t)written >= capacity || errno == EILSEQ) {
       free(message);
       goto format_failed;
     }
@@ -490,9 +497,7 @@ ant_value_t js_create_error_at(
     }
   }
   /* stack capture removed (see above) */
-
-  if (!is_err(value))
-    /* annotation disabled (see above) */
+  /* annotation disabled (see above) */
 
   return raise_created_error(js, value);
 }
