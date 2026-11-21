@@ -31,6 +31,7 @@ static AntbEngine* agbCEngineForJs(ant_t* js);
 #include "modules/timer.h" /* ant_realm_install_timers: browser realms need timers */
 #include "modules/textcodec.h" /* td_set_provider: host-supplied legacy codecs */
 #include "ptr.h"        /* js_set_native / js_get_native (static inline) */
+#include "modules/buffer.h" /* create_arraybuffer_copy / typed arrays */
 #include "gc/roots.h"   /* gc_register_root: keep wrapper objects alive */
 #include "gc.h"         /* gc_run: forced collection in tests */
 #include "interrupt.h"  /* sv_jit_arm_interrupts: arming happens in antb_engine_create only */
@@ -76,6 +77,9 @@ static void engines_unlock(void)
 }
 
 static AntbValue* alloc_value(ant_t* js, ant_value_t v);
+static void agbPinDropEngine(ant_t* js);
+static void agbRememberThrown(AntbEngine* e, ant_value_t thrown);
+static void agbReleaseEngineSettles(AntbEngine* engine);
 
 void antb_set_logger(AntbLogFn fn, void* user)
 {
@@ -121,11 +125,24 @@ struct AntbEngine {
      * still saw "agave" in the dead frame, the next one got NULL and the new
      * worker thread died in strlen() during bootstrap. */
     char* argv[2];
+    /* Host-raised exception (antb_throw): handed to JS when the running native
+     * callback returns. Rooted while pending. */
+    ant_value_t thrown;
+    int         throw_pending;
+    /* Last value thrown by antb_call/antb_eval/antb_construct, waiting for
+     * antb_take_thrown (a host with try/catch semantics needs the object, not
+     * the formatted string). Rooted while pending. */
+    ant_value_t pending_thrown;
+    int         has_pending_thrown;
 };
 
 struct AntbValue {
     ant_t*      js;
     ant_value_t v;
+    /* Nonzero when this handle is a GC root (see antb_pin). The count lives in
+     * the process-wide pin table, not here; this is just "was pinned at all",
+     * so release can skip the table lookup for the common unpinned case. */
+    unsigned    pins;
 };
 
 /* ------------------------------------------------------------------------- */
@@ -262,9 +279,12 @@ void antb_engine_destroy(AntbEngine* engine)
     agbReleaseEngineWrappers(engine);
     agbReleaseEngineClasses(engine);
     agbReleaseEngineMethods(engine);
+    agbReleaseEngineSettles(engine);
 
-    if (engine->js)
+    if (engine->js) {
+        agbPinDropEngine(engine->js);
         js_destroy(engine->js);
+    }
     {
         struct AntbFilename* fn = engine->filenames;
         while (fn) {
@@ -318,6 +338,7 @@ static AntbValue* antb_eval_mode(AntbEngine* engine, const char* src, int len, c
         /* The value returned by eval is an error marker; the real thrown value
          * lives in the isolate until it is taken. */
         ant_value_t thrown = js_take_thrown(engine->js, v);
+        agbRememberThrown(engine, is_err(thrown) ? v : thrown);
         copy_cstr(engine, "evaluation failed", is_err(thrown) ? v : thrown);
         if (err) {
             *err = (char*)malloc(strlen(engine->err) + 1);
@@ -397,6 +418,7 @@ AntbValue* antb_eval_module(AntbEngine* engine, const char* src, int len,
 
     if (is_err(v)) {
         ant_value_t thrown = js_take_thrown(engine->js, v);
+        agbRememberThrown(engine, is_err(thrown) ? v : thrown);
         copy_cstr(engine, "module evaluation failed", is_err(thrown) ? v : thrown);
         if (err) {
             *err = (char*)malloc(strlen(engine->err) + 1);
@@ -745,7 +767,9 @@ char* antb_to_utf8(const AntbValue* value)
 
 void antb_value_release(AntbValue* value)
 {
-    free(value);
+    /* Kept for the browser, which pairs every allocation with this: values are
+     * unpinned here too, so a host that pins handles gets refcount semantics. */
+    antb_release(value);
 }
 
 void antb_free(void* p)
@@ -782,6 +806,321 @@ static AntbValue* alloc_value(ant_t* js, ant_value_t v)
         return NULL;
     out->js = js;
     out->v  = v;
+    return out;
+}
+
+/* --- value handle pinning ------------------------------------------------ */
+/* gc_pin_permanent() sets a flag on the object, it is not a count: pinning the
+ * same value twice and unpinning once would drop the host's guarantee while a
+ * handle still points at it. This table keeps the count and only the 0->1 /
+ * 1->0 transitions touch the GC. */
+typedef struct {
+    ant_t*      js;
+    ant_value_t v;
+    uint32_t    count;
+    uint8_t     used;   /* 0 empty, 1 live, 2 tombstone */
+} agb_pin_entry;
+
+static agb_pin_entry* g_pins    = NULL;
+static size_t         g_pinCap  = 0;
+static size_t         g_pinFill = 0;   /* live + tombstones */
+
+static uint64_t agbPinHash(ant_t* js, ant_value_t v)
+{
+    uint64_t h = (uint64_t)(uintptr_t)v + ((uint64_t)(uintptr_t)js << 3);
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33;
+    return h;
+}
+
+static agb_pin_entry* agbPinLookup(agb_pin_entry* tab, size_t cap, ant_t* js, ant_value_t v)
+{
+    size_t i = (size_t)(agbPinHash(js, v) & (uint64_t)(cap - 1));
+
+    for (;;) {
+        agb_pin_entry* e = &tab[i];
+
+        if (e->used == 0)
+            return NULL;
+        if (e->used == 1 && e->js == js && e->v == v)
+            return e;
+        i = (i + 1) & (cap - 1);
+    }
+}
+
+static int agbPinGrow(void)
+{
+    size_t cap = g_pinCap ? g_pinCap * 2 : 128;
+    agb_pin_entry* tab = (agb_pin_entry*)calloc(cap, sizeof(*tab));
+    size_t i;
+
+    if (!tab)
+        return 0;
+
+    for (i = 0; i < g_pinCap; ++i) {
+        agb_pin_entry* src = &g_pins[i];
+
+        if (src->used != 1)
+            continue;
+        {
+            size_t j = (size_t)(agbPinHash(src->js, src->v) & (uint64_t)(cap - 1));
+
+            while (tab[j].used == 1)
+                j = (j + 1) & (cap - 1);
+            tab[j] = *src;
+        }
+    }
+
+    free(g_pins);
+    g_pins    = tab;
+    g_pinCap  = cap;
+    g_pinFill = 0;
+    for (i = 0; i < cap; ++i)
+        if (tab[i].used == 1)
+            ++g_pinFill;
+    return 1;
+}
+
+/* Adds one root reference. Safe to call on non-objects: gc_pin_permanent()
+ * ignores values it cannot root, and the count still balances. */
+static void agbPinAdd(ant_t* js, ant_value_t v)
+{
+    agb_pin_entry* e;
+
+    if (!js)
+        return;
+    if (g_pinCap == 0 && !agbPinGrow())
+        return;
+    if ((g_pinFill + 1) * 4 >= g_pinCap * 3 && !agbPinGrow())
+        return;
+
+    e = agbPinLookup(g_pins, g_pinCap, js, v);
+    if (e) {
+        ++e->count;
+        return;
+    }
+
+    {
+        size_t i = (size_t)(agbPinHash(js, v) & (uint64_t)(g_pinCap - 1));
+
+        while (g_pins[i].used == 1)
+            i = (i + 1) & (g_pinCap - 1);
+        if (g_pins[i].used == 0)
+            ++g_pinFill;
+        g_pins[i].js    = js;
+        g_pins[i].v     = v;
+        g_pins[i].count = 1;
+        g_pins[i].used  = 1;
+    }
+    gc_pin_permanent(js, v);
+}
+
+static void agbPinDel(ant_t* js, ant_value_t v)
+{
+    agb_pin_entry* e;
+
+    if (!js || g_pinCap == 0)
+        return;
+
+    e = agbPinLookup(g_pins, g_pinCap, js, v);
+    if (!e)
+        return;
+    if (e->count > 1) {
+        --e->count;
+        return;
+    }
+
+    gc_unpin_permanent(js, v);
+    e->used = 2;   /* tombstone: keeps probe chains intact */
+}
+
+/* Drops every entry that belongs to a dying isolate. The heap is about to be
+ * freed, so the GC is not told anything; stale js pointers must not survive
+ * into the next engine, though. */
+static void agbPinDropEngine(ant_t* js)
+{
+    size_t i;
+
+    for (i = 0; i < g_pinCap; ++i) {
+        if (g_pins[i].used == 1 && g_pins[i].js == js)
+            g_pins[i].used = 2;
+    }
+    if (g_pinFill > 0) {
+        size_t live = 0;
+
+        for (i = 0; i < g_pinCap; ++i)
+            if (g_pins[i].used == 1)
+                ++live;
+        if (live * 4 < g_pinCap)
+            agbPinGrow();
+    }
+}
+
+void antb_pin(AntbValue* value)
+{
+    if (!value || !value->js)
+        return;
+    agbPinAdd(value->js, value->v);
+    ++value->pins;
+}
+
+void antb_unpin(AntbValue* value)
+{
+    if (!value || !value->js || !value->pins)
+        return;
+    agbPinDel(value->js, value->v);
+    --value->pins;
+}
+
+void antb_release(AntbValue* value)
+{
+    if (!value)
+        return;
+    if (value->pins && value->js)
+        agbPinDel(value->js, value->v);
+    free(value);
+}
+
+AntbValue* antb_retain(const AntbValue* value)
+{
+    AntbValue* out;
+
+    if (!value || !value->js)
+        return NULL;
+    out = alloc_value(value->js, value->v);
+    if (!out)
+        return NULL;
+    antb_pin(out);
+    return out;
+}
+
+/* --- host-raised exceptions ---------------------------------------------- */
+/* A native callback cannot return an error in the agave model (returning 0
+ * means "undefined"), so the host records the value here and the trampoline
+ * hands it to the VM as the call's result: Ant treats an error value as a
+ * throw, which is what page code expects from `throw`/TypeError. */
+
+static void agbRememberThrown(AntbEngine* e, ant_value_t thrown)
+{
+    if (!e || !e->js)
+        return;
+
+    if (e->has_pending_thrown)
+        gc_unpin_permanent(e->js, e->pending_thrown);
+    e->pending_thrown     = thrown;
+    e->has_pending_thrown = 1;
+    gc_pin_permanent(e->js, thrown);
+}
+
+/* Takes the exception staged by antb_throw, or 0 when the callback raised
+ * none. Clears the slot so the next callback starts clean. */
+static ant_value_t agbTakeRaised(AntbEngine* e)
+{
+    ant_value_t v;
+
+    if (!e || !e->throw_pending)
+        return 0;
+    v = e->thrown;
+    e->throw_pending = 0;
+    e->thrown        = 0;
+    gc_unpin_permanent(e->js, v);
+    return v;
+}
+
+AntbValue* antb_make_error(AntbEngine* engine, const char* ctor_name, const char* msg)
+{
+    js_err_type_t type = JS_ERR_GENERIC;
+    ant_value_t err;
+
+    if (!engine || !engine->js)
+        return NULL;
+
+    if (ctor_name) {
+        if (!strcmp(ctor_name, "TypeError"))      type = JS_ERR_TYPE;
+        else if (!strcmp(ctor_name, "RangeError")) type = JS_ERR_RANGE;
+        else if (!strcmp(ctor_name, "SyntaxError")) type = JS_ERR_SYNTAX;
+        else if (!strcmp(ctor_name, "ReferenceError")) type = JS_ERR_REFERENCE;
+        else if (!strcmp(ctor_name, "EvalError")) type = JS_ERR_EVAL;
+        else if (!strcmp(ctor_name, "URIError"))  type = JS_ERR_URI;
+    }
+
+    err = Ant_Error_Create(engine->js, type, msg ? msg : "");
+    return alloc_value(engine->js, err);
+}
+
+void antb_throw(AntbEngine* engine, const AntbValue* err)
+{
+    ant_value_t marker;
+
+    if (!engine || !engine->js || !err || !err->js)
+        return;
+    if (engine->throw_pending)
+        gc_unpin_permanent(engine->js, engine->thrown);
+
+    /* js_throw() records the value as the isolate's pending exception and
+     * answers the marker the VM expects back from the call; returning the bare
+     * error object would look like an ordinary value and the page would never
+     * see a throw. */
+    marker = js_throw(engine->js, err->v);
+    engine->thrown        = marker;
+    engine->throw_pending = 1;
+    gc_pin_permanent(engine->js, marker);
+}
+
+void antb_throw_type_error(AntbEngine* engine, const char* msg)
+{
+    AntbValue* err;
+
+    if (!engine)
+        return;
+    err = antb_make_error(engine, "TypeError", msg);
+    if (!err)
+        return;
+    antb_throw(engine, err);
+    antb_release(err);
+}
+
+void antb_throw_range_error(AntbEngine* engine, const char* msg)
+{
+    AntbValue* err;
+
+    if (!engine)
+        return;
+    err = antb_make_error(engine, "RangeError", msg);
+    if (!err)
+        return;
+    antb_throw(engine, err);
+    antb_release(err);
+}
+
+void antb_throw_out_of_memory(AntbEngine* engine)
+{
+    AntbValue* err;
+
+    if (!engine || !engine->js)
+        return;
+    err = alloc_value(engine->js, Ant_Error_CreateOutOfMemory(engine->js));
+    if (!err)
+        return;
+    antb_throw(engine, err);
+    antb_release(err);
+}
+
+AntbValue* antb_take_thrown(AntbEngine* engine)
+{
+    AntbValue* out;
+    ant_value_t v;
+
+    if (!engine || !engine->js || !engine->has_pending_thrown)
+        return NULL;
+
+    v = engine->pending_thrown;
+    engine->has_pending_thrown = 0;
+    engine->pending_thrown     = 0;
+    gc_unpin_permanent(engine->js, v);
+
+    out = alloc_value(engine->js, v);
     return out;
 }
 
@@ -2581,12 +2920,19 @@ static ant_value_t agb_dispatch(int slot, ant_t* js, ant_value_t* args, int narg
 
     {
         int handled = e->fn(e->engine, self_p, arg_ptrs, n, &out_v, e->user);
+        ant_value_t raised;
 
         /* Paired with g_context_activate above, on both paths: the host has to
          * put its document/realm binding back before the JS that called this
          * method continues. */
         if (g_context_leave)
             g_context_leave(e->engine);
+
+        /* antb_throw(): the host wants this call to unwind. Ant recognises an
+         * error value as a throw, so hand it back as the result. */
+        raised = agbTakeRaised(e->engine);
+        if (raised)
+            return raised;
 
         if (!handled)
             return js_mkundef();
@@ -2632,16 +2978,19 @@ static void agbReleaseEngineMethods(AntbEngine* engine)
         --g_method_count;
 }
 
-void antb_define_method(AntbEngine* engine, AntbValue* obj, const char* name,
-                        AntbNativeFn fn, void* user)
+/* Allocates a trampoline slot and returns a standalone function value bound to
+ * (fn, user). Used both by antb_define_method (installed on an object) and
+ * antb_make_function (returned to the host as a value). Returns 0 on failure. */
+static ant_value_t agbNewFunctionValue(AntbEngine* engine, const char* name,
+                                       AntbNativeFn fn, void* user)
 {
     agb_method_entry* e;
     ant_value_t f;
     int slot = -1;
     int i;
 
-    if (!engine || !obj || !name || !fn)
-        return;
+    if (!engine || !engine->js || !name || !fn)
+        return 0;
 
     /* Reuse slots freed by destroyed engines before growing the table. */
     for (i = 0; i < g_method_count; ++i) {
@@ -2653,22 +3002,47 @@ void antb_define_method(AntbEngine* engine, AntbValue* obj, const char* name,
 
     if (slot < 0) {
         if (g_method_count >= AGB_TRAMPOLINE_COUNT)
-            return;
+            return 0;
         slot = g_method_count++;
     }
 
     e = &g_methods[slot];
     e->engine = engine;
     e->js   = engine->js;
-    e->obj  = obj->v;
+    e->obj  = 0;
     e->fn   = fn;
     e->user = user;
     strncpy(e->name, name, sizeof(e->name) - 1);
     e->name[sizeof(e->name) - 1] = '\0';
 
-    f = js_mkfun_dyn(g_tramps[slot]);
     /* js_set_function_name needs a real object; T_CFUNC rejects it */
+    f = js_mkfun_dyn(g_tramps[slot]);
+    return f;
+}
+
+void antb_define_method(AntbEngine* engine, AntbValue* obj, const char* name,
+                        AntbNativeFn fn, void* user)
+{
+    ant_value_t f;
+
+    if (!engine || !obj || !name || !fn)
+        return;
+
+    f = agbNewFunctionValue(engine, name, fn, user);
+    if (!f)
+        return;
+
     js_setprop(engine->js, obj->v, js_mkstr(engine->js, name, strlen(name)), f);
+}
+
+AntbValue* antb_make_function(AntbEngine* engine, const char* name,
+                              AntbNativeFn fn, void* user)
+{
+    ant_value_t f = agbNewFunctionValue(engine, name ? name : "", fn, user);
+
+    if (!f)
+        return NULL;
+    return alloc_value(engine->js, f);
 }
 
 /* --- accessor properties ------------------------------------------------- */
@@ -2717,8 +3091,13 @@ static ant_value_t agb_getter_trampoline(ant_t* js, ant_value_t obj,
     out_v.js  = js;
     out_v.v   = js_mkundef();
 
-    if (!fn(entry->engine, &self_v, name, &out_v, user))
+    if (!fn(entry->engine, &self_v, name, &out_v, user)) {
+        ant_value_t raised = agbTakeRaised(entry->engine);
+
+        if (raised)
+            return raised;
         return js_mkundef();
+    }
 
     return out_v.v;
 }
@@ -2848,7 +3227,9 @@ AntbValue* antb_call(AntbEngine* engine, const AntbValue* fn, const AntbValue* s
     if (g_call_debug)
         fprintf(stderr, "[call] leave fn=%p\n", (void*)fn->v);
     if (is_err(r)) {
-        copy_cstr(engine, "call failed", js_take_thrown(engine->js, r));
+        ant_value_t thrown = js_take_thrown(engine->js, r);
+        agbRememberThrown(engine, thrown);
+        copy_cstr(engine, "call failed", thrown);
         if (err) {
             *err = (char*)malloc(strlen(engine->err) + 1);
             if (*err)
@@ -3079,21 +3460,6 @@ int antb_object_adopt_native(AntbEngine* engine, AntbValue* obj, AntbClass* klas
         }
         return 1;
     }
-}
-
-AntbValue* antb_retain(const AntbValue* value)
-{
-    AntbValue* out;
-
-    if (!value || !value->js)
-        return NULL;
-
-    out = alloc_value(value->js, value->v);
-    if (!out)
-        return NULL;
-
-    gc_pin_permanent(value->js, out->v);
-    return out;
 }
 
 int antb_to_boolean(const AntbValue* value)
@@ -3893,3 +4259,390 @@ void antb_class_install_properties(AntbEngine* engine, AntbClass* klass, AntbVal
 
 
 
+
+/* ========================================================================= */
+/* host compat (qjs-shaped hosts: canvas-cpp)                                */
+/* ========================================================================= */
+/*
+ * Everything below exists so a host written against a reference-counted engine
+ * can run on Ant without rewriting its bindings. The agave-facing API above is
+ * untouched: the extra entry points are additive, and no existing semantic is
+ * relaxed.
+ */
+
+int antb_is_undefined(const AntbValue* value)
+{
+    return value && value->js && vtype(value->v) == kTypeUndefined;
+}
+
+int antb_is_null(const AntbValue* value)
+{
+    return value && value->js && vtype(value->v) == kTypeNull;
+}
+
+int antb_is_object(const AntbValue* value)
+{
+    return value && value->js && is_object_type(value->v);
+}
+
+int antb_is_array(const AntbValue* value)
+{
+    return value && value->js && js_is_array(value->v);
+}
+
+int antb_is_error(const AntbValue* value)
+{
+    return value && value->js && is_err(value->v);
+}
+
+AntbValue* antb_make_undefined(AntbEngine* engine)
+{
+    if (!engine || !engine->js)
+        return NULL;
+    return alloc_value(engine->js, js_mkundef());
+}
+
+AntbValue* antb_make_int32(AntbEngine* engine, int32_t v)
+{
+    if (!engine || !engine->js)
+        return NULL;
+    return alloc_value(engine->js, js_mknum((double)v));
+}
+
+AntbValue* antb_make_float64(AntbEngine* engine, double v)
+{
+    if (!engine || !engine->js)
+        return NULL;
+    return alloc_value(engine->js, js_mknum(v));
+}
+
+int antb_to_int32(const AntbValue* value, int32_t* out)
+{
+    double d;
+
+    if (!value || !value->js || !out)
+        return -1;
+    /* Symbols and BigInts have no meaningful numeric conversion here; Ant's
+     * js_to_number() answers NaN for them instead of throwing, which is what a
+     * to-int32 that cannot raise needs. */
+    d = js_to_number(value->js, value->v);
+    *out = js_to_int32(d);
+    return 0;
+}
+
+int antb_to_uint32(const AntbValue* value, uint32_t* out)
+{
+    double d;
+
+    if (!value || !value->js || !out)
+        return -1;
+    d = js_to_number(value->js, value->v);
+    *out = js_to_uint32(d);
+    return 0;
+}
+
+int antb_to_float64(const AntbValue* value, double* out)
+{
+    if (!value || !value->js || !out)
+        return -1;
+    *out = js_to_number(value->js, value->v);
+    return 0;
+}
+
+/* ---- properties from values --------------------------------------------- */
+
+static int agbDescFlags(unsigned flags)
+{
+    int out = 0;
+
+    if (flags & ANTB_PROP_WRITABLE)     out |= JS_DESC_W;
+    if (flags & ANTB_PROP_ENUMERABLE)   out |= JS_DESC_E;
+    if (flags & ANTB_PROP_CONFIGURABLE) out |= JS_DESC_C;
+    return out;
+}
+
+void antb_define_value(AntbEngine* engine, AntbValue* obj, const char* name,
+                       const AntbValue* value, unsigned flags)
+{
+    if (!engine || !engine->js || !obj || !name || !value)
+        return;
+
+    js_setprop(engine->js, obj->v,
+               js_mkstr(engine->js, name, strlen(name)), value->v);
+    if (flags)
+        js_set_descriptor(engine->js, obj->v, name, strlen(name), agbDescFlags(flags));
+}
+
+void antb_define_getset(AntbEngine* engine, AntbValue* obj, const char* name,
+                        const AntbValue* getter, const AntbValue* setter,
+                        unsigned flags)
+{
+    ant_value_t g;
+    ant_value_t s;
+
+    if (!engine || !engine->js || !obj || !name)
+        return;
+
+    g = (getter && getter->js) ? getter->v : js_mkundef();
+    s = (setter && setter->js) ? setter->v : js_mkundef();
+
+    js_set_accessor_desc(engine->js, obj->v, name, strlen(name), g, s,
+                         agbDescFlags(flags));
+}
+
+void antb_set_elem(AntbEngine* engine, AntbValue* obj, uint32_t index,
+                   const AntbValue* value)
+{
+    if (!engine || !engine->js || !obj || !value)
+        return;
+    if (js_is_array(obj->v)) {
+        js_arr_set_index(engine->js, obj->v, (ant_offset_t)index, value->v);
+        return;
+    }
+    js_setprop_keyed(engine->js, obj->v, js_mknum((double)index), value->v);
+}
+
+AntbValue* antb_get_elem(AntbEngine* engine, AntbValue* obj, uint32_t index)
+{
+    char key[24];
+    ant_value_t v;
+
+    if (!engine || !engine->js || !obj)
+        return NULL;
+
+    if (js_is_array(obj->v))
+        return alloc_value(engine->js, js_arr_get(engine->js, obj->v, (ant_offset_t)index));
+
+    snprintf(key, sizeof(key), "%u", index);
+    v = js_get(engine->js, obj->v, key);
+    return alloc_value(engine->js, is_err(v) ? js_mkundef() : v);
+}
+
+/* ---- typed arrays ------------------------------------------------------- */
+
+AntbValue* antb_make_uint8array_copy(AntbEngine* engine, const void* data, size_t len)
+{
+    ArrayBufferData* buf;
+    ant_value_t ta;
+
+    if (!engine || !engine->js)
+        return NULL;
+
+    buf = create_array_buffer_data(engine->js, len);
+    if (!buf)
+        return NULL;
+    if (data && len)
+        memcpy(buf->data, data, len);
+
+    ta = create_typed_array(engine->js, TYPED_ARRAY_UINT8, buf, 0, len,
+                            engine->js->builtins.typedarray_protos[TYPED_ARRAY_UINT8]);
+    /* create_typed_array() takes over the storage (it frees `buf` itself). */
+    if (is_err(ta))
+        return NULL;
+    return alloc_value(engine->js, ta);
+}
+
+int antb_uint8array_data(AntbValue* value, uint8_t** data, size_t* len)
+{
+    TypedArrayData* ta;
+
+    if (!value || !value->js || !value->js || !data || !len)
+        return 0;
+
+    ta = buffer_get_typedarray_data(value->v);
+    if (!ta || ta->type != TYPED_ARRAY_UINT8 || !Ant_Buffer_IsLive(ta->buffer)) {
+        *data = NULL;
+        *len  = 0;
+        return 0;
+    }
+
+    *data = ta->buffer->data + ta->byte_offset;
+    *len  = ta->byte_length;
+    return 1;
+}
+
+AntbValue* antb_make_arraybuffer_copy(AntbEngine* engine, const void* data, size_t len)
+{
+    ant_value_t ab;
+
+    if (!engine || !engine->js)
+        return NULL;
+
+    ab = create_arraybuffer_copy(engine->js, data, len);
+    if (is_err(ab))
+        return NULL;
+    return alloc_value(engine->js, ab);
+}
+
+int antb_arraybuffer_data(AntbValue* value, uint8_t** data, size_t* len)
+{
+    ArrayBufferData* ab;
+
+    if (!value || !value->js || !data || !len)
+        return 0;
+
+    ab = buffer_get_arraybuffer_data(value->v);
+    if (!ab || !Ant_Buffer_IsLive(ab)) {
+        *data = NULL;
+        *len  = 0;
+        return 0;
+    }
+
+    *data = ab->data;
+    *len  = ab->length;
+    return 1;
+}
+
+/* ---- promises ----------------------------------------------------------- */
+
+typedef struct agb_settle {
+    AntbEngine* engine;
+    ant_value_t promise;
+    int         reject;
+    struct agb_settle* next;
+} agb_settle;
+
+static agb_settle* g_settles = NULL;
+
+/* The settle functions hold the promise by value; the struct is not a JS
+ * closure, so the GC cannot see that edge. Pin it while the struct exists (a
+ * capability is tiny and usually short-lived; the engine owns the table). */
+static void agbPinSettlePromise(AntbEngine* engine, ant_value_t p)
+{
+    gc_pin_permanent(engine->js, p);
+}
+
+static void agbReleaseEngineSettles(AntbEngine* engine)
+{
+    agb_settle* s = g_settles;
+    agb_settle** prev = &g_settles;
+
+    while (s) {
+        agb_settle* next = s->next;
+
+        if (s->engine == engine) {
+            *prev = next;
+            free(s);
+        } else {
+            prev = &s->next;
+        }
+        s = next;
+    }
+}
+
+static int agb_promise_settle(AntbEngine* engine, AntbValue* self, AntbValue** args,
+                              int argc, AntbValue* out, void* user)
+{
+    agb_settle* s = (agb_settle*)user;
+    ant_value_t v = (argc > 0 && args[0]) ? args[0]->v : js_mkundef();
+
+    (void)self;
+    if (!engine || !engine->js)
+        return 0;
+
+    if (s && s->reject)
+        js_reject_promise(engine->js, s->promise, v);
+    else
+        js_resolve_promise(engine->js, s->promise, v);
+
+    out->js = engine->js;
+    out->v  = js_mkundef();
+    return 1;
+}
+
+AntbValue* antb_make_promise(AntbEngine* engine, AntbValue** resolve, AntbValue** reject)
+{
+    ant_value_t p;
+    AntbValue* out;
+
+    if (resolve) *resolve = NULL;
+    if (reject)  *reject  = NULL;
+    if (!engine || !engine->js)
+        return NULL;
+
+    p = js_mkpromise(engine->js);
+    if (is_err(p))
+        return NULL;
+
+    if (resolve) {
+        agb_settle* s = (agb_settle*)calloc(1, sizeof(*s));
+
+        if (s) {
+            s->engine  = engine;
+            s->promise = p;
+            agbPinSettlePromise(engine, p);
+            s->next    = g_settles;
+            g_settles  = s;
+            *resolve = antb_make_function(engine, "resolve", agb_promise_settle, s);
+        }
+    }
+    if (reject) {
+        agb_settle* s = (agb_settle*)calloc(1, sizeof(*s));
+
+        if (s) {
+            s->engine  = engine;
+            s->promise = p;
+            agbPinSettlePromise(engine, p);
+            s->reject  = 1;
+            s->next    = g_settles;
+            g_settles  = s;
+            *reject = antb_make_function(engine, "reject", agb_promise_settle, s);
+        }
+    }
+
+    out = alloc_value(engine->js, p);
+    return out;
+}
+
+/* ---- finalizers --------------------------------------------------------- */
+
+#define AGB_TAG_FINAL 0x4146494Eu   /* 'AFIN' */
+
+typedef struct {
+    AntbFinalizerFn fn;
+    void*           user;
+} agb_final_user;
+
+static void agb_object_finalizer(ant_t* js, ant_object_t* obj)
+{
+    ant_value_t v = js_obj_from_ptr(obj);
+    agb_final_user* u;
+
+    (void)js;
+    if (!v)
+        return;
+
+    u = (agb_final_user*)js_get_native(v, AGB_TAG_FINAL);
+    if (!u)
+        return;
+
+    js_set_native(v, NULL, AGB_TAG_FINAL);
+    if (u->fn)
+        u->fn(u->user);
+    free(u);
+}
+
+void antb_set_finalizer(AntbValue* obj, AntbFinalizerFn fn, void* user)
+{
+    agb_final_user* u;
+
+    if (!obj || !obj->js)
+        return;
+
+    u = (agb_final_user*)calloc(1, sizeof(*u));
+    if (!u)
+        return;
+    u->fn   = fn;
+    u->user = user;
+
+    js_set_native(obj->v, u, AGB_TAG_FINAL);
+    js_set_finalizer(obj->v, agb_object_finalizer);
+}
+
+/* ---- gc ----------------------------------------------------------------- */
+
+void antb_set_gc_enabled(AntbEngine* engine, int enabled)
+{
+    (void)engine;
+    gc_disabled = enabled ? false : true;
+}

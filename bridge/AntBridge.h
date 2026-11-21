@@ -11,6 +11,7 @@
 #define ANT_BRIDGE_H
 
 #include <stddef.h>   /* size_t, for the text-codec provider callbacks */
+#include <stdint.h>   /* int32_t/uint32_t/uint8_t, host compat helpers */
 
 #ifdef __cplusplus
 extern "C" {
@@ -300,8 +301,9 @@ AGB_API AntbValue* antb_wrap_native_owner(AntbEngine* engine, void* ptr, unsigne
  * the cache stops handing them out. */
 AGB_API void antb_release_owner(AntbEngine* engine, void* owner);
 
-/* Makes a copy of `value` that survives garbage collection (the handle leaks on
- * purpose; use it for stored callbacks such as DOM event listeners). */
+/* Makes a copy of `value` that survives garbage collection. The handle is
+ * pinned for as long as it lives: pair it with antb_release (or antb_unpin) if
+ * the host owns the handle; the browser keeps them for the page's lifetime. */
 AGB_API AntbValue* antb_retain(const AntbValue* value);
 
 /* JS truthiness of a value (used to assert `a === b` results). */
@@ -454,6 +456,113 @@ AGB_API void antb_object_set_proto(AntbValue* obj, const AntbValue* proto);
 
 /* The object's [[Prototype]], or NULL when there is none. */
 AGB_API AntbValue* antb_object_get_proto(AntbEngine* engine, AntbValue* obj);
+
+/* ---- host compat: values ------------------------------------------------ */
+/* The functions below exist for hosts that replace a reference-counted engine
+ * (QuickJS) and need the same shape of API: value handles whose lifetime the
+ * host controls, host-raised exceptions, promises, typed arrays and accessor
+ * installation from a value rather than from a callback.
+ *
+ * They are additive: the agave-facing functions above keep their semantics, so
+ * nothing here changes how the browser uses the bridge. */
+
+AGB_API int antb_is_undefined(const AntbValue* value);
+AGB_API int antb_is_null(const AntbValue* value);
+AGB_API int antb_is_object(const AntbValue* value);   /* objects + functions */
+AGB_API int antb_is_array(const AntbValue* value);
+AGB_API int antb_is_error(const AntbValue* value);    /* thrown-value marker */
+
+AGB_API AntbValue* antb_make_undefined(AntbEngine* engine);
+AGB_API AntbValue* antb_make_int32(AntbEngine* engine, int32_t v);
+AGB_API AntbValue* antb_make_float64(AntbEngine* engine, double v);
+
+/* Coercion without exceptions: 0 = ok, -1 = the value cannot be converted. */
+AGB_API int antb_to_int32(const AntbValue* value, int32_t* out);
+AGB_API int antb_to_uint32(const AntbValue* value, uint32_t* out);
+AGB_API int antb_to_float64(const AntbValue* value, double* out);
+
+/* ---- host compat: handle ownership -------------------------------------- */
+/* antb_pin makes the handle a GC root; repeated calls are counted, so a host
+ * can mirror QuickJS's JS_DupValue with antb_pin and JS_FreeValue with
+ * antb_release. Values returned by the bridge are NOT rooted by default (the
+ * browser relies on that: it creates thousands of short-lived handles per
+ * frame), so a host with refcount semantics must pin what it keeps. */
+AGB_API void antb_pin(AntbValue* value);
+AGB_API void antb_unpin(AntbValue* value);
+
+/* unpin (when pinned) + free the handle. NULL is a no-op. */
+AGB_API void antb_release(AntbValue* value);
+
+/* New handle for the same value, already pinned. NULL on failure. */
+AGB_API AntbValue* antb_retain(const AntbValue* value);
+
+/* ---- host compat: exceptions -------------------------------------------- */
+/* Creates an error value. `ctor_name` is "Error", "TypeError", "RangeError",
+ * "SyntaxError", "ReferenceError", "EvalError" or "URIError"; anything else
+ * falls back to a plain Error. */
+AGB_API AntbValue* antb_make_error(AntbEngine* engine, const char* ctor_name, const char* msg);
+
+/* Raises `err` in the running JS: the native callback that called this
+ * unwinds with that value, so page code sees a normal `catch (e) { ... }`.
+ * Takes effect when the callback returns. */
+AGB_API void antb_throw(AntbEngine* engine, const AntbValue* err);
+
+AGB_API void antb_throw_type_error(AntbEngine* engine, const char* msg);
+AGB_API void antb_throw_range_error(AntbEngine* engine, const char* msg);
+AGB_API void antb_throw_out_of_memory(AntbEngine* engine);
+
+/* The value thrown by the last failed antb_call / antb_eval / antb_construct
+ * (NULL when nothing is pending). Transfers ownership to the caller. */
+AGB_API AntbValue* antb_take_thrown(AntbEngine* engine);
+
+/* ---- host compat: properties from values -------------------------------- */
+/* Property flags for antb_define_value / antb_define_getset. */
+#define ANTB_PROP_ENUMERABLE    1u
+#define ANTB_PROP_CONFIGURABLE  2u
+#define ANTB_PROP_WRITABLE      4u
+
+/* A standalone JS function value (not installed on any object). */
+AGB_API AntbValue* antb_make_function(AntbEngine* engine, const char* name,
+                                      AntbNativeFn fn, void* user);
+
+/* obj.name = value, with the given flags. */
+AGB_API void antb_define_value(AntbEngine* engine, AntbValue* obj, const char* name,
+                               const AntbValue* value, unsigned flags);
+
+/* obj.name becomes an accessor whose getter/setter are function values
+ * (either may be NULL for "absent"). */
+AGB_API void antb_define_getset(AntbEngine* engine, AntbValue* obj, const char* name,
+                                const AntbValue* getter, const AntbValue* setter,
+                                unsigned flags);
+
+/* obj[index] (arrays and array-likes). */
+AGB_API void antb_set_elem(AntbEngine* engine, AntbValue* obj, uint32_t index,
+                           const AntbValue* value);
+AGB_API AntbValue* antb_get_elem(AntbEngine* engine, AntbValue* obj, uint32_t index);
+
+/* ---- host compat: typed arrays ------------------------------------------ */
+AGB_API AntbValue* antb_make_uint8array_copy(AntbEngine* engine, const void* data, size_t len);
+AGB_API int antb_uint8array_data(AntbValue* value, uint8_t** data, size_t* len);
+
+AGB_API AntbValue* antb_make_arraybuffer_copy(AntbEngine* engine, const void* data, size_t len);
+AGB_API int antb_arraybuffer_data(AntbValue* value, uint8_t** data, size_t* len);
+
+/* ---- host compat: promises ---------------------------------------------- */
+/* Creates a pending promise plus its resolve/reject functions (the equivalent
+ * of JS_NewPromiseCapability). Either out pointer may be NULL. */
+AGB_API AntbValue* antb_make_promise(AntbEngine* engine,
+                                     AntbValue** resolve, AntbValue** reject);
+
+/* ---- host compat: lifetime hooks ---------------------------------------- */
+/* Runs when the GC frees the object `obj` wraps. The finalizer never runs for
+ * values the host still pins. */
+typedef void (*AntbFinalizerFn)(void* user);
+AGB_API void antb_set_finalizer(AntbValue* obj, AntbFinalizerFn fn, void* user);
+
+/* ---- host compat: gc ---------------------------------------------------- */
+/* 0 stops automatic collection for the whole process (the engine's own heap is
+ * still freed by antb_engine_destroy). 1 restores the default schedule. */
+AGB_API void antb_set_gc_enabled(AntbEngine* engine, int enabled);
 
 /* ---- misc --------------------------------------------------------------- */
 

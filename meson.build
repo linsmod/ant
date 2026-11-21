@@ -318,6 +318,19 @@ bridge_method_slots_test = executable(
 )
 test('bridge-method-slots', bridge_method_slots_test)
 
+# Host-compat surface: reference-counted handles, host-raised exceptions,
+# promises, typed arrays, accessors from values and finalizers. This is the
+# contract canvas-cpp's qjs compatibility layer is written against.
+bridge_host_compat_test = executable(
+  'test-bridge-host-compat',
+  files('tests/test_bridge_host_compat.c', 'bridge/AntBridge.c'),
+  include_directories: [include, include_directories('bridge')],
+  dependencies: libant_dep,
+  c_args: ['-std=gnu23', '-UNDEBUG'],
+  build_by_default: false
+)
+test('bridge-host-compat', bridge_host_compat_test)
+
 # The class registry is per engine and dynamic (the DOM binding layer creates
 # one class per interface: ~120 per engine, and interfaces can declare more
 # than the old 32 attributes). The old process-wide 128-slot table lost the
