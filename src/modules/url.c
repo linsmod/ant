@@ -1339,6 +1339,18 @@ static ant_value_t builtin_fileURLToPath(ant_params_t) {
   char *decoded = url_decode_component(s.pathname);
   url_state_clear(&s);
   if (!decoded) return js_mkerr(js, "allocation failure");
+
+#ifdef _WIN32
+  /* Node's fileURLToPath() drops the leading slash before a drive letter:
+   * file:///h:/x -> h:/x.  Keep the decoded path usable by fs/path. */
+  if (decoded[0] == '/' && decoded[1] &&
+      decoded[2] == ':' &&
+      ((decoded[1] >= 'A' && decoded[1] <= 'Z') ||
+       (decoded[1] >= 'a' && decoded[1] <= 'z'))) {
+    memmove(decoded, decoded + 1, strlen(decoded));
+  }
+#endif
+
   ant_value_t ret = js_mkstr(js, decoded, strlen(decoded));
   
   free(decoded);
@@ -1351,12 +1363,25 @@ static ant_value_t builtin_pathToFileURL(ant_params_t) {
     
   size_t len;
   const char *path = js_getstr(js, args[0], &len);
-  size_t total = 7 + len;
+#ifdef _WIN32
+  /* h:/x must become file:///h:/x (empty authority + absolute path), not
+   * file://h:/x where "h:" would be parsed as the host. */
+  const bool drive = len >= 2 &&
+      ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+      path[1] == ':';
+  const size_t prefix = drive ? 8 : 7;
+#else
+  const size_t prefix = 7;
+#endif
+  size_t total = prefix + len;
   char *buf = malloc(total + 1);
   if (!buf) return js_mkerr(js, "allocation failure");
   
   memcpy(buf, "file://", 7);
-  memcpy(buf + 7, path, len);
+#ifdef _WIN32
+  if (drive) buf[7] = '/';
+#endif
+  memcpy(buf + prefix, path, len);
   buf[total] = '\0';
   
   url_state_t *s = calloc(1, sizeof(url_state_t));

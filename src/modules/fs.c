@@ -1439,6 +1439,14 @@ static ant_value_t fs_coerce_file_url_path(ant_t *js, ant_value_t arg) {
   if (parsed.protocol && strcmp(parsed.protocol, "file:") == 0) {
   char *decoded = url_decode_component(parsed.pathname);
   if (decoded) {
+#ifdef _WIN32
+    /* file:///h:/x -> h:/x (same rule as fileURLToPath). */
+    if (decoded[0] == '/' && decoded[1] && decoded[2] == ':' &&
+        ((decoded[1] >= 'A' && decoded[1] <= 'Z') ||
+         (decoded[1] >= 'a' && decoded[1] <= 'z'))) {
+      memmove(decoded, decoded + 1, strlen(decoded));
+    }
+#endif
     path = js_mkstr(js, decoded, strlen(decoded));
     free(decoded);
   }}
