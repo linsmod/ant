@@ -8777,7 +8777,14 @@ sv_func_t *sv_compile(
     ast_contains_direct_eval(program))
   ) top_fn.flags |= FN_USES_NEW_TARGET;
 
-  sv_code_unit_t *unit = sv_compile_mode_is_eval(mode) || mode == SV_COMPILE_REPL ? sv_code_unit_begin(js) : NULL;
+  /* Every compiled program gets a code unit, not just eval/REPL. Scripts
+   * compiled without one copy their source text and string constants into the
+   * permanent code arena (sv_code_text -> code_arena_alloc), so a host that
+   * evaluates changing scripts repeatedly (injected events, virtual DOM
+   * updates) leaks the whole source on every call. With a unit, the source is
+   * tied to the unit's lifetime and the GC frees it once none of its functions
+   * survive. */
+  sv_code_unit_t *unit = sv_code_unit_begin(js);
   const char *text = copy_source_text(js, source, source_len);
   
   if (!text && source && source_len > 0) {

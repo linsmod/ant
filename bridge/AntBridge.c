@@ -1353,6 +1353,12 @@ void antb_pump(AntbEngine* engine)
     if (js->loop)
         ant_uv_run(js->loop, UV_RUN_NOWAIT);
     js_poll_events(js);
+    /* Host-driven event loops pump the engine instead of js_run_event_loop(),
+     * so reactor_idle_gc() never runs there. Large string/rope pools below the
+     * allocation thresholds would otherwise grow forever: run the idle
+     * collector here (it only runs when allocations since the last pass make
+     * it worthwhile). */
+    gc_idle(js, -1);
 }
 
 AGB_API const char* antb_last_call(void)

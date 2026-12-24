@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <time.h>
 #include "shapes.h"
+#include "cage.h"
 #include "interrupt.h"
 
 #include "gc/objects.h"
@@ -361,6 +362,20 @@ void gc_run(ant_t *js) {
   );
   
   gc_refresh_alloc_limit(js);
+  if (getenv("AGB_GC_TRACE")) {
+    ant_string_pool_stats_t ss = js_string_pool_stats(&js->pool.string);
+    fprintf(stderr,
+            "[gctrace] before=%zu after=%zu live=%zu pool=%zu code=%zu arrays=%zu"
+            " parse=%zu codeext=%zu sLive=%zu sReuse=%zu sQuar=%zu sb=%u/%u/%u cage=%zu units=%u spare=%u\n",
+            bytes_before, gc_heap_bytes(js, js->gc.pool_last_live),
+            js->obj_arena.live_count, js->gc.pool_last_live,
+            js->code_units.held_bytes, js->alloc_bytes.arrays,
+            parse_arena_get_memory(js), code_arena_get_memory(js),
+            ss.large_live.capacity, ss.large_reusable.capacity, ss.large_quarantine.capacity,
+            ss.large_live.blocks, ss.large_reusable.blocks, ss.large_quarantine.blocks,
+            ant_cage_used_bytes(), js->code_units.unit_count, js->code_units.spare_count);
+    fflush(stderr);
+  }
   js->gc_running = false;
 }
 

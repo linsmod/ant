@@ -40,6 +40,10 @@ void ant_cage_free(void *ptr, size_t size) {
   free(ptr);
 }
 
+size_t ant_cage_used_bytes(void) {
+  return 0;
+}
+
 bool ant_cage_set_size(size_t size) {
   (void)size;
   return false;
@@ -300,6 +304,15 @@ void ant_cage_free(void *ptr, size_t size) {
   cage_lock_acquire();
   if (cage_decommit(ptr, rounded)) cage_put_locked(offset, rounded);
   cage_lock_release();
+}
+
+size_t ant_cage_used_bytes(void) {
+  size_t used = 0;
+  cage_lock_acquire();
+  if (ant_cage_reserved_size >= cage_free_bytes)
+    used = ant_cage_reserved_size - cage_free_bytes;
+  cage_lock_release();
+  return used;
 }
 
 bool ant_cage_set_size(size_t size) {
