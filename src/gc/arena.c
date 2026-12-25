@@ -4,7 +4,7 @@
 #include <pthread.h>
 #endif
 
-static constexpr size_t ARENA_INITIAL_COMMIT = 2ULL * 1024 * 1024;
+static constexpr size_t ARENA_INITIAL_COMMIT = 256ULL * 1024;
 static constexpr size_t ARENA_MIN_GROW = 64ULL * 1024;
 static constexpr unsigned ARENA_CAGE_KEEP_SHIFT = 5;
 
