@@ -9,7 +9,7 @@
 #define JIT_HEAP_FINE_MAX 4096
 #define JIT_HEAP_FINE_CLASSES (JIT_HEAP_FINE_MAX / JIT_HEAP_ALIGN)
 
-static const uint32_t jit_heap_coarse[] = {8192, 16384, 32768, 65536, 131072};
+static const uint32_t jit_heap_coarse[] = {8192, 16384, 32768};
 #define JIT_HEAP_COARSE_CLASSES (sizeof(jit_heap_coarse) / sizeof(jit_heap_coarse[0]))
 
 #define JIT_HEAP_CLASSES (JIT_HEAP_FINE_CLASSES + JIT_HEAP_COARSE_CLASSES)
