@@ -805,6 +805,17 @@ static sv_jit_func_t jit_compile_tier(ant_t *js, sv_func_t *func, sv_closure_t *
   while ((insn = DLIST_HEAD(MIR_insn_t, c->jit_func->u.func->insns)) != NULL)
     MIR_remove_insn(c->ctx, c->jit_func, insn);
 
+  bool keep_module = false;
+  if (c->mod)
+    for (MIR_item_t it = DLIST_HEAD(MIR_item_t, c->mod->items); it; it = DLIST_NEXT(MIR_item_t, it))
+      if (it->item_type == MIR_bss_item || it->item_type == MIR_data_item ||
+          it->item_type == MIR_ref_data_item || it->item_type == MIR_lref_data_item ||
+          it->item_type == MIR_expr_data_item) { keep_module = true; break; }
+  if (c->mod && !keep_module) {
+    MIR_remove_module(c->ctx, c->mod);
+    c->mod = NULL;
+  }
+
   jit_release_gen_scratch(c->jc, c->ctx);
 
   struct timespec compile_t1;

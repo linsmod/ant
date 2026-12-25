@@ -4,6 +4,8 @@
 #include <stdatomic.h>
 #include <windows.h>
 #include "heap.h"
+#include <stdio.h>
+#include <stdlib.h>
 
 size_t jit_heap_page_round(size_t size) {
   static _Atomic size_t cached = 0;
@@ -48,6 +50,7 @@ jit_heap_chunk_t *jit_heap_chunk_map(void) {
   jit_heap_chunk_t *c = (jit_heap_chunk_t *)base;
   c->reservation = p;
   c->reservation_size = 2 * JIT_HEAP_CHUNK_SIZE;
+  if (getenv("ANT_JIT_TRACE")) fprintf(stderr, "[jit] +chunk base=%p reserve=%zu\n", (void *)base, JIT_HEAP_CHUNK_SIZE);
   return c;
 }
 

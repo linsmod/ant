@@ -1,6 +1,8 @@
 #include "heap.h"
 #include "ant.h"
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #define JIT_HEAP_ALIGN 16
 #define JIT_HEAP_CHUNK_HEADER 80
@@ -240,6 +242,16 @@ static void jit_heap_chunk_unmap(jit_heap_chunk_t *c) {
 
 void jit_heap_release(MIR_heap_t h) {
   if (!h) return;
+  if (getenv("ANT_JIT_TRACE")) {
+    size_t empty = 0, avail = 0, full = 0, avail_live = 0, full_live = 0;
+    for (size_t cls = 0; cls < JIT_HEAP_CLASSES; cls++) {
+      for (jit_heap_chunk_t *c = h->avail[cls]; c; c = c->next) { avail++; avail_live += c->live; }
+      for (jit_heap_chunk_t *c = h->full[cls]; c; c = c->next) { full++; full_live += c->live; }
+    }
+    for (jit_heap_chunk_t *c = h->empty; c; c = c->next) empty++;
+    fprintf(stderr, "[jit] release empty=%zu avail=%zu(live=%zu) full=%zu(live=%zu) maps=%zu\n",
+      empty, avail, avail_live, full, full_live, h->map_count);
+  }
   jit_heap_chunk_t *c, *next;
   for (c = h->empty; c != NULL; c = next) {
     next = c->next;
