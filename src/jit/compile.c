@@ -811,12 +811,40 @@ static sv_jit_func_t jit_compile_tier(ant_t *js, sv_func_t *func, sv_closure_t *
       if (it->item_type == MIR_bss_item || it->item_type == MIR_data_item ||
           it->item_type == MIR_ref_data_item || it->item_type == MIR_lref_data_item ||
           it->item_type == MIR_expr_data_item) { keep_module = true; break; }
-  if (c->mod && !keep_module) {
+  if (keep_module && getenv("ANT_JIT_TRACE")) {
+    int funcs = 0, datas = 0, others = 0;
+    size_t dataBytes = 0;
+    for (MIR_item_t it = DLIST_HEAD(MIR_item_t, c->mod->items); it; it = DLIST_NEXT(MIR_item_t, it)) {
+      if (it->item_type == MIR_func_item) funcs++;
+      else if (it->item_type == MIR_data_item) { datas++; dataBytes += it->u.data->nel * _MIR_type_size(c->ctx, it->u.data->el_type); }
+      else others++;
+    }
+    fprintf(stderr, "[jit] keep module func=%s items func=%d data=%d(%zuB) other=%d (free metadata)\n",
+            c->func->debug && c->func->debug->name ? c->func->debug->name : "<anonymous>",
+            funcs, datas, dataBytes, others);
+  }
+  void* cold_ns_addr = (tier == SV_JIT_TIER_COLD && c->cold_ns_item) ? c->cold_ns_item->addr : NULL;
+  bool keep_module_data = keep_module && generated != NULL;
+
+  jit_release_gen_scratch(c->jc, c->ctx);
+
+  if (c->mod) {
+    if (keep_module_data) {
+      /* Generated code may reference loaded data/bss section bytes, but not the
+       * MIR item/prototype/import metadata. Keep the section memory alive (disarm
+       * its ownership) and drop the module: otherwise every compiled function
+       * pins its function item plus 200+ helper prototypes/imports in the JIT
+       * heap for the lifetime of the engine. */
+      for (MIR_item_t it = DLIST_HEAD(MIR_item_t, c->mod->items); it; it = DLIST_NEXT(MIR_item_t, it))
+        if (it->addr != NULL &&
+            (it->item_type == MIR_bss_item || it->item_type == MIR_data_item ||
+             it->item_type == MIR_ref_data_item || it->item_type == MIR_lref_data_item ||
+             it->item_type == MIR_expr_data_item))
+          it->section_head_p = FALSE;
+    }
     MIR_remove_module(c->ctx, c->mod);
     c->mod = NULL;
   }
-
-  jit_release_gen_scratch(c->jc, c->ctx);
 
   struct timespec compile_t1;
   clock_gettime(CLOCK_MONOTONIC, &compile_t1);
@@ -835,8 +863,8 @@ static sv_jit_func_t jit_compile_tier(ant_t *js, sv_func_t *func, sv_closure_t *
   c->func->jit_code_retier = retier;
   c->func->jit_await_park = c->await_park;
   
-  if (tier == SV_JIT_TIER_COLD && c->cold_ns_item && c->cold_ns_item->addr) {
-    ((int64_t *)c->cold_ns_item->addr)[1] = JIT_COLD_PROMOTE_COMPILE_MULTIPLE * JIT_HOT_COMPILE_COLD_RATIO * compile_ns;
+  if (tier == SV_JIT_TIER_COLD && cold_ns_addr) {
+    ((int64_t *)cold_ns_addr)[1] = JIT_COLD_PROMOTE_COMPILE_MULTIPLE * JIT_HOT_COMPILE_COLD_RATIO * compile_ns;
   }
   
   if (sv_jit_warn_unlikely) fprintf(
