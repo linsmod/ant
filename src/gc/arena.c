@@ -191,6 +191,8 @@ __attribute__((noinline)) bool fixed_arena_refill(ant_fixed_arena_t *a) {
 
 void fixed_arena_trim(ant_fixed_arena_t *a, uint32_t index, size_t used) {
   if (index >= a->chunk_count) return;
+  uint32_t before_chunks = a->chunk_count;
+  size_t before_committed = a->committed;
   while (a->chunk_count > index + 1) arena_chunk_release(a, --a->chunk_count);
 
   ant_arena_chunk_t *chunk = &a->chunks[index];
@@ -204,4 +206,11 @@ void fixed_arena_trim(ant_fixed_arena_t *a, uint32_t index, size_t used) {
   chunk->used = used;
   arena_chunk_publish(a, index, true);
   arena_point_at(a, index, used);
+
+  static int arena_trace = -1;
+  if (arena_trace < 0) arena_trace = getenv("ANT_ARENA_TRACE") != NULL;
+  if (arena_trace)
+    fprintf(stderr, "[arena] trim id=%u elem=%zu chunk=%u used=%zu chunks=%u->%u committed=%zu->%zu live=%zu\n",
+      a->id, a->elem_size, index, used, before_chunks, a->chunk_count,
+      before_committed, a->committed, a->live_count);
 }

@@ -27,7 +27,25 @@
 #ifndef ANT_WASM_EMBED
 #include <setjmp.h>
 #endif
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <time.h>
+#endif
 #include <utarray.h>
+
+static unsigned long long gc_trace_now_ms(void) {
+#ifdef _WIN32
+  return (unsigned long long)GetTickCount64();
+#else
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (unsigned long long)ts.tv_sec * 1000ull + (unsigned long long)ts.tv_nsec / 1000000ull;
+#endif
+}
 
 const char *gc_mark_phase = "?";
 
@@ -1771,6 +1789,12 @@ static void gc_sweep(ant_t *js) {
   uint32_t live_chunk = 0;
   size_t live_used = 0;
 
+  static int arena_trace = -1;
+  if (arena_trace < 0) arena_trace = getenv("ANT_ARENA_TRACE") != NULL;
+  size_t live_before = oa->live_count;
+  uint32_t chunks_before = oa->chunk_count;
+  size_t committed_before = oa->committed;
+
   js->objects = NULL;
   oa->free_list = NULL;
 
@@ -1809,6 +1833,11 @@ static void gc_sweep(ant_t *js) {
   js->objects_old = old;
   if (oa->chunk_count && (live_chunk + 1 < oa->chunk_count || live_used < fixed_arena_chunk_used(oa, live_chunk)))
     fixed_arena_trim(oa, live_chunk, live_used);
+
+  if (arena_trace)
+    fprintf(stderr, "[arena +%llums] sweep realm=%p chunks=%u->%u committed=%zu->%zu live=%zu->%zu live_chunk=%u used=%zu found=%d\n",
+      gc_trace_now_ms(), (void *)js->realm, chunks_before, oa->chunk_count, committed_before, oa->committed,
+      live_before, oa->live_count, live_chunk, live_used, found_live ? 1 : 0);
 }
 
 void gc_pin_existing_objects(ant_t *js) {
