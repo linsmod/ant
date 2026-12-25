@@ -645,6 +645,32 @@ AntbRealm* antb_realm_create(AntbEngine* engine)
     return (AntbRealm*)realm;
 }
 
+AntbRealm* antb_realm_create_main(AntbEngine* engine)
+{
+    ant_t* js;
+    ant_realm_t* old;
+    AntbRealm* realm;
+
+    if (!engine || !engine->js)
+        return NULL;
+
+    js = engine->js;
+    old = js->main_realm;
+    realm = antb_realm_create(engine);
+    if (!realm)
+        return NULL;
+
+    /* The engine is reused across documents: promote the fresh realm to the
+     * isolate's main realm and demote the old one so the GC can collect it
+     * (ant_realm_collect skips is_main realms forever). */
+    if (old && (AntbRealm*)old != realm)
+        old->is_main = false;
+    ((ant_realm_t*)realm)->is_main = true;
+    js->main_realm = (ant_realm_t*)realm;
+
+    return realm;
+}
+
 AntbRealm* antb_realm_enter(AntbEngine* engine, AntbRealm* realm)
 {
     if (!engine || !engine->js || !realm)
@@ -823,6 +849,8 @@ typedef struct {
     uint8_t     used;   /* 0 empty, 1 live, 2 tombstone */
 } agb_pin_entry;
 
+extern const char* gc_pin_origin;
+
 static agb_pin_entry* g_pins    = NULL;
 static size_t         g_pinCap  = 0;
 static size_t         g_pinFill = 0;   /* live + tombstones */
@@ -915,6 +943,7 @@ static void agbPinAdd(ant_t* js, ant_value_t v)
         g_pins[i].count = 1;
         g_pins[i].used  = 1;
     }
+    gc_pin_origin = "antb_pin";
     gc_pin_permanent(js, v);
 }
 
@@ -1012,6 +1041,7 @@ static void agbRememberThrown(AntbEngine* e, ant_value_t thrown)
         gc_unpin_permanent(e->js, e->pending_thrown);
     e->pending_thrown     = thrown;
     e->has_pending_thrown = 1;
+    gc_pin_origin = "pending_thrown";
     gc_pin_permanent(e->js, thrown);
 }
 
@@ -3368,7 +3398,7 @@ static agb_wrapper_entry g_wrappers[AGB_MAX_WRAPPERS];
 #define AGB_WRAPPER_HASH_SIZE 65521   /* prime */
 
 static int                g_wrapperHash[AGB_WRAPPER_HASH_SIZE];   /* index+1 */
-static int                g_wrapper_count = 0;   /* entries in use */
+static int                g_wrapper_count = 0;   /* high-water next fresh slot (never shrinks) */
 static int                g_wrapper_free  = 0;    /* free list head (index+1) */
 
 static unsigned agbWrapperBucket(ant_t* js, void* realm, void* ptr, unsigned tag)
@@ -3446,6 +3476,11 @@ static AntbValue* agbWrapNativeOwner(AntbEngine* engine, void* ptr, unsigned tag
         e->freeNext = 0;
 
         /* keep the wrapper alive for the lifetime of the engine */
+        if (getenv("ANT_REALM_TRACE_VERBOSE"))
+            fprintf(stderr, "[wrap] new idx=%d obj=%p ptr=%p tag=%u realm=%p js=%p epoch=%llu\n",
+                    idx, (void*)vptr(obj), ptr, tag, realm, (void*)e->js,
+                    (unsigned long long)e->js->gc.epoch);
+        gc_pin_origin = "wrap";
         gc_pin_permanent(e->js, e->value);
 
         {
@@ -3520,6 +3555,7 @@ int antb_object_adopt_native(AntbEngine* engine, AntbValue* obj, AntbClass* klas
         e->value = obj->v;
         e->owner = owner;
         js_set_native(obj->v, ptr, (uint32_t)tag);
+        gc_pin_origin = "adopt";
         gc_pin_permanent(engine->js, obj->v);
         if (!js_get_native(obj->v, AGB_TAG_GETTER))
             antb_class_install_properties(engine, klass, obj);
@@ -3551,6 +3587,7 @@ int antb_object_adopt_native(AntbEngine* engine, AntbValue* obj, AntbClass* klas
             e->freeNext = 0;
 
             js_set_native(obj->v, ptr, (uint32_t)tag);
+            gc_pin_origin = "adopt_new";
             gc_pin_permanent(engine->js, obj->v);
             if (!js_get_native(obj->v, AGB_TAG_GETTER))
                 antb_class_install_properties(engine, klass, obj);
@@ -3595,6 +3632,7 @@ struct AntbClassProp {
 struct AntbClass {
     AntbEngine*       engine;
     ant_t*            js;
+    void*             realm;      /* realm that created the class/prototype */
     ant_value_t       proto;      /* GC root */
     struct AntbClass* next;       /* per-engine list */
     struct AntbClass* parent;     /* interface parent, NULL for a plain class */
@@ -3647,10 +3685,12 @@ AntbClass* antb_class_create(AntbEngine* engine, const char* name)
 
     k->engine = engine;
     k->js     = engine->js;
+    k->realm  = (void*)engine->js->realm;
     k->proto  = mkobj(engine->js, 0);
     strncpy(k->name, name, sizeof(k->name) - 1);
 
     /* the prototype must outlive every instance */
+    gc_pin_origin = "class";
     gc_pin_permanent(engine->js, k->proto);
 
     k->next = g_classes;
@@ -3913,15 +3953,16 @@ static void agbWrapperRelease(int idx)
      * marked (and therefore alive) for the lifetime of the engine, which
      * defeats per-frame realm collection. JS references keep it alive on
      * their own. */
+    if (getenv("ANT_REALM_TRACE_VERBOSE"))
+        fprintf(stderr, "[wrap] release idx=%d obj=%p ptr=%p tag=%u realm=%p js=%p epoch=%llu\n",
+                idx, (void*)vptr(e->value), e->ptr, e->tag, e->realm, (void*)e->js,
+                (unsigned long long)e->js->gc.epoch);
     gc_unpin_permanent(e->js, e->value);
 
     e->used = 0;
     e->next = 0;
     e->freeNext = g_wrapper_free;
     g_wrapper_free = idx + 1;
-
-    if (g_wrapper_count > 0)
-        g_wrapper_count--;
 }
 
 /* Releases the wrappers of one owner (the document that owned the native
@@ -3944,12 +3985,47 @@ void antb_release_owner(AntbEngine* engine, void* owner)
 
 /* Releases the wrappers that belong to one realm: a frame's JS world is going
  * away and its wrapper objects (and their permanent pins) must not outlive it. */
+/* The interface/class set is built per realm (every realm gets its own
+ * prototypes and constructors). Releasing a realm must drop its classes too:
+ * each prototype is permanently pinned, so a class left in g_classes keeps the
+ * whole realm reachable after an engine is reused for the next document. */
+static void agbReleaseRealmClasses(AntbEngine* engine, void* realm)
+{
+    struct AntbClass** link = &g_classes;
+    int n = 0;
+
+    while (*link) {
+        struct AntbClass* k = *link;
+
+        if (k->js == engine->js && k->realm == realm) {
+            *link = k->next;
+            gc_unpin_permanent(k->js, k->proto);
+            free(k->props);
+            free(k);
+            n++;
+            continue;
+        }
+
+        link = &k->next;
+    }
+    if (getenv("ANT_REALM_TRACE"))
+        fprintf(stderr, "[realm] classes %p freed=%d\n", realm, n);
+}
+
 void antb_release_realm(AntbEngine* engine, AntbRealm* realm)
 {
     int i;
 
     if (!engine || !engine->js || !realm)
         return;
+
+    agbReleaseRealmClasses(engine, (void*)realm);
+
+    /* The realm's timers/immediates/microtasks close over its global and DOM
+     * objects. Cancel them first: a realm that is going away must not keep
+     * running callbacks against a document that is already gone, and with an
+     * engine that is reused across documents it must not stay alive either. */
+    ant_realm_clear_jobs(engine->js, (ant_realm_t*)realm);
 
     for (i = 0; i < AGB_MAX_WRAPPERS; ++i) {
         agb_wrapper_entry* e = &g_wrappers[i];
@@ -4609,6 +4685,7 @@ static agb_settle* g_settles = NULL;
  * capability is tiny and usually short-lived; the engine owns the table). */
 static void agbPinSettlePromise(AntbEngine* engine, ant_value_t p)
 {
+    gc_pin_origin = "settle";
     gc_pin_permanent(engine->js, p);
 }
 

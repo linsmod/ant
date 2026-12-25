@@ -21,6 +21,8 @@
 #include "modules/abort.h"
 #include "loop.h"
 #include "modules/timer.h"
+
+extern const char *gc_mark_phase;
 #include "modules/process.h"
 #include "modules/generator.h"
 #include "modules/iterator.h"
@@ -41,6 +43,7 @@ typedef struct timer_entry {
   bool detached;
   uint64_t timeout_ms;
   uv_timer_t handle;
+  ant_realm_t *realm;   /* realm that created the timer */
 } timer_entry_t;
 
 enum {
@@ -71,6 +74,8 @@ typedef struct microtask_entry {
   struct microtask_entry *next;
   uint8_t argc;
   uint8_t kind;
+  bool dead;
+  ant_realm_t *realm;
   ant_value_t argv[];
 } microtask_entry_t;
 
@@ -82,6 +87,7 @@ typedef struct immediate_entry {
   ant_value_t handle;
   struct immediate_entry *next;
   int argc;
+  ant_realm_t *realm;   /* realm that created the immediate */
   ant_value_t argv[];
 } immediate_entry_t;
 
@@ -448,6 +454,7 @@ static ant_value_t js_set_timeout(ant_params_t) {
   entry->closed = 0;
   entry->is_interval = 0;
   entry->timeout_ms = ms;
+  entry->realm = js->realm ? js->realm : js->main_realm;
   
   add_timer_entry(js, entry);
   js->timers.active_timer_count++;
@@ -483,6 +490,7 @@ static ant_value_t js_set_interval(ant_params_t) {
   entry->closed = 0;
   entry->is_interval = 1;
   entry->timeout_ms = ms;
+  entry->realm = js->realm ? js->realm : js->main_realm;
   
   add_timer_entry(js, entry);
   js->timers.active_timer_count++;
@@ -525,6 +533,7 @@ static ant_value_t js_set_immediate(ant_params_t) {
   entry->refed = true;
   entry->handle = js_mkundef();
   entry->next = NULL;
+  entry->realm = js->realm ? js->realm : js->main_realm;
   
   if (js->timers.immediates_tail == NULL) {
     js->timers.immediates = entry;
@@ -948,15 +957,23 @@ static constexpr uint32_t MICROTASK_FREE_JOBS_MAX = 256;
 static constexpr size_t MICROTASK_POOLED_BYTES = sizeof(microtask_entry_t) + MICROTASK_POOLED_ARGS * sizeof(ant_value_t);
 
 static microtask_entry_t *microtask_entry_new(ant_t *js, int nargs) {
-  if (nargs > MICROTASK_POOLED_ARGS)
-    return calloc(1, sizeof(microtask_entry_t) + (size_t)nargs * sizeof(ant_value_t));
+  if (nargs > MICROTASK_POOLED_ARGS) {
+    microtask_entry_t *entry = calloc(1, sizeof(microtask_entry_t) + (size_t)nargs * sizeof(ant_value_t));
+    if (entry) entry->realm = js->realm;
+    return entry;
+  }
 
   microtask_entry_t *entry = js->timers.free_jobs;
-  if (!entry) return calloc(1, MICROTASK_POOLED_BYTES);
+  if (!entry) {
+    entry = calloc(1, MICROTASK_POOLED_BYTES);
+    if (entry) entry->realm = js->realm;
+    return entry;
+  }
 
   js->timers.free_jobs = entry->next;
   js->timers.free_job_count--;
   memset(entry, 0, MICROTASK_POOLED_BYTES);
+  entry->realm = js->realm;
   
   return entry;
 }
@@ -1135,7 +1152,8 @@ void queue_promise_trigger(ant_t *js, ant_value_t promise) {
 }
 
 static inline void process_microtask_entry(ant_t *js, microtask_entry_t *entry) {
-  if (!entry) return;
+  if (!entry || entry->dead) return;
+  if (entry->realm && entry->realm->disposed) return;
 
   if (entry->kind == MT_PROMISE_TRIGGER) {
     GC_ROOT_SAVE(root_mark, js);
@@ -1298,8 +1316,10 @@ static void process_microtasks_internal(ant_t *js, bool check_unhandled_rejectio
   if (at_job_boundary) gc_weak_clear_kept_alive(js);
 }
 
+static void discard_jobs(ant_t *js, microtask_entry_t *entry);
+
 void ant_realm_run_microtasks(ant_t *js, ant_realm_t *realm) {
-while (realm->microtasks) {
+while (realm->microtasks && !realm->disposed) {
   microtask_entry_t *batch = realm->microtasks;
   realm->microtasks = realm->microtasks_tail = NULL;
   
@@ -1311,6 +1331,14 @@ while (realm->microtasks) {
     
     process_microtask_entry(js, entry);
     microtask_entry_free(js, entry);
+    
+    if (realm->disposed) {
+      discard_jobs(js, batch);
+      batch = NULL;
+      realm->microtasks_processing = NULL;
+      discard_jobs(js, realm->microtasks);
+      realm->microtasks = realm->microtasks_tail = NULL;
+    }
   }
 }}
 
@@ -1508,6 +1536,65 @@ static void discard_jobs(ant_t *js, microtask_entry_t *entry) {
   }
 }
 
+static void mark_dead_realm_jobs(microtask_entry_t *list, ant_realm_t *realm) {
+  for (microtask_entry_t *e = list; e; e = e->next) {
+    if (e->realm != realm) continue;
+    e->dead = true;
+    e->realm = NULL;
+  }
+}
+
+static void remove_realm_jobs(
+  ant_t *js, microtask_entry_t **head, microtask_entry_t **tail, ant_realm_t *realm
+) {
+  microtask_entry_t *keep_head = NULL, *keep_tail = NULL;
+  microtask_entry_t *e = *head;
+  while (e) {
+    microtask_entry_t *next = e->next;
+    if (e->realm == realm) {
+      e->next = NULL;
+      discard_jobs(js, e);
+    } else {
+      if (keep_tail) keep_tail->next = e; else keep_head = e;
+      keep_tail = e;
+      e->next = NULL;
+    }
+    e = next;
+  }
+  *head = keep_head;
+  if (tail) *tail = keep_tail;
+}
+
+/* The host is tearing down one realm while keeping the isolate alive (the
+ * engine is reused for the next document): stop every timer/immediate and
+ * microtask that belongs to the realm so it can be collected and cannot run
+ * against the old document. */
+void ant_realm_clear_jobs(ant_t *js, ant_realm_t *realm) {
+  if (!js || !realm) return;
+
+  realm->disposed = true;
+  discard_jobs(js, realm->microtasks);
+  realm->microtasks = realm->microtasks_tail = NULL;
+  mark_dead_realm_jobs(realm->microtasks_processing, realm);
+  mark_dead_realm_jobs(js->timers.microtasks_processing, realm);
+  mark_dead_realm_jobs(js->timers.next_ticks_processing, realm);
+  remove_realm_jobs(js, &js->timers.microtasks, &js->timers.microtasks_tail, realm);
+  remove_realm_jobs(js, &js->timers.next_ticks, &js->timers.next_ticks_tail, realm);
+
+  int closed = 0;
+  for (timer_entry_t *t = js->timers.timers, *next; t; t = next) {
+    next = t->next;
+    if (t->realm == realm) { timer_close_entry(js, t); closed++; }
+  }
+  if (getenv("ANT_REALM_TRACE"))
+    fprintf(stderr, "[realm] clear_jobs %p global=%p timers=%d\n", (void*)realm, (void*)vptr(realm->global), closed);
+
+  immediate_entry_t *lists[2] = { js->timers.immediates, js->timers.immediates_processing };
+  for (int l = 0; l < 2; ++l)
+    for (immediate_entry_t *e = lists[l]; e; e = e->next)
+      if (e->realm == realm) e->active = 0;
+}
+
 void cleanup_timer_module(ant_t *js) {
   ant_timer_state_t *t = &js->timers;
   
@@ -1546,6 +1633,8 @@ void cleanup_timer_module(ant_t *js) {
 
 static void gc_mark_jobs(ant_t *js, microtask_entry_t *m, gc_mark_fn mark) {
   for (; m; m = m->next) {
+    if (m->dead) continue;
+    if (m->realm && m->realm->disposed) continue;
     mark(js, m->callback);
     if (microtask_holds_coro(m->kind)) gc_mark_coroutine(js, m->u.coro);
     else mark(js, m->u.promise);
@@ -1555,37 +1644,49 @@ static void gc_mark_jobs(ant_t *js, microtask_entry_t *m, gc_mark_fn mark) {
 
 void gc_mark_timers(ant_t *js, gc_mark_fn mark) {
   bool minor = js->gc.minor;
+  gc_mark_phase = "timers.timers";
   for (timer_entry_t *t = js->timers.timers; t; t = t->next) {
     if (minor && !t->young) break;
     if (minor) t->young = false;
     if (!t->active) continue;
+    if (t->realm && t->realm->disposed) continue;
     if (is_object_type(t->obj)) mark(js, t->obj);
     mark(js, t->callback);
     for (int i = 0; i < t->nargs; i++) mark(js, t->args[i]);
   }
   
+  gc_mark_phase = "timers.microtasks";
   gc_mark_jobs(js, js->timers.microtasks, mark);
+  gc_mark_phase = "timers.microtasks_proc";
   gc_mark_jobs(js, js->timers.microtasks_processing, mark);
   
+  gc_mark_phase = "timers.realm_microtasks";
   for (ant_realm_t *realm = js->realms; realm; realm = realm->next) {
     gc_mark_jobs(js, realm->microtasks, mark);
     gc_mark_jobs(js, realm->microtasks_processing, mark);
   }
   
+  gc_mark_phase = "timers.next_ticks";
   for (microtask_entry_t *m = js->timers.next_ticks; m; m = m->next) {
+    if (m->dead || (m->realm && m->realm->disposed)) continue;
     mark(js, m->callback);
     mark(js, m->u.promise);
     for (uint8_t i = 0; i < m->argc; i++) mark(js, m->argv[i]);
   }
   
+  gc_mark_phase = "timers.next_ticks_proc";
   for (microtask_entry_t *m = js->timers.next_ticks_processing; m; m = m->next) {
+    if (m->dead || (m->realm && m->realm->disposed)) continue;
     mark(js, m->callback);
     mark(js, m->u.promise);
     for (uint8_t i = 0; i < m->argc; i++) mark(js, m->argv[i]);
   }
   
+  gc_mark_phase = "timers.immediates";
   immediate_entry_t *immediate_lists[2] = { js->timers.immediates, js->timers.immediates_processing };
   for (int l = 0; l < 2; l++) for (immediate_entry_t *i = immediate_lists[l]; i; i = i->next) {
+    if (!i->active) continue;
+    if (i->realm && i->realm->disposed) continue;
     mark(js, i->callback);
     mark(js, i->handle);
     for (int a = 0; a < i->argc; a++) mark(js, i->argv[a]);

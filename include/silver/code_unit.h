@@ -35,6 +35,8 @@ struct sv_code_unit {
 
   bool compiling;
   bool immortal;
+  bool realm_dead;
+  void *realm;
 };
 
 typedef struct {
@@ -49,6 +51,7 @@ typedef struct {
   size_t held_bytes;
   
   ant_value_t *young_values;
+  void **young_realms;
   size_t young_len;
   size_t young_cap;
 
@@ -82,6 +85,7 @@ static inline bool sv_code_unit_dying(const sv_code_unit_t *unit, uint64_t epoch
 }
 
 void sv_code_units_sweep(ant_t *js, uint64_t epoch);
+void sv_code_units_drop_realm(ant_t *js, void *realm);
 void sv_code_units_destroy(ant_t *js);
 
 #endif

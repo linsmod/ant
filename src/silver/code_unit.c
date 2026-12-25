@@ -1,5 +1,6 @@
 #include "silver/code_unit.h"
 #include "silver/engine.h"
+#include "silver/jit.h"
 
 #include "cage.h"
 #include "runtime.h"
@@ -149,6 +150,7 @@ sv_code_unit_t *sv_code_unit_begin(ant_t *js) {
   if (!unit) return NULL;
 
   unit->js = js;
+  unit->realm = (void*)js->realm;
   sv_code_unit_pin(unit);
   
   unit->compiling = true;
@@ -208,15 +210,19 @@ bool sv_code_unit_retain_template(ant_t *js, sv_func_t *func, ant_value_t value)
   if (!func || !func->unit) return gc_pin_permanent(js, value);
 
   sv_code_units_t *u = &js->code_units;
-  ant_value_t *young = vec_grow(
-    u->young_values, &u->young_cap,
-    u->young_len + 1, sizeof(*young), 64
-  );
-  
-  if (!young) return false;
-  u->young_values = young;
-  
-  u->young_values[u->young_len++] = value;
+  if (u->young_len == u->young_cap) {
+    size_t cap = u->young_cap ? u->young_cap * 2 : 64;
+    ant_value_t *young = realloc(u->young_values, cap * sizeof(*young));
+    if (!young) return false;
+    u->young_values = young;
+    void **realms = realloc(u->young_realms, cap * sizeof(*realms));
+    if (!realms) return false;
+    u->young_realms = realms;
+    u->young_cap = cap;
+  }
+  u->young_values[u->young_len] = value;
+  u->young_realms[u->young_len] = (void*)js->realm;
+  u->young_len++;
   return true;
 }
 
@@ -307,6 +313,7 @@ static void func_release(ant_t *js, sv_func_t *func) {
 
 static void unit_free(ant_t *js, sv_code_unit_t *unit) {
   sv_code_units_t *u = &js->code_units;
+  sv_jit_release_unit(unit);
   
   for (sv_func_t *func = unit->funcs; func; func = func->unit_next) {
     func_release(js, func);
@@ -323,6 +330,28 @@ static void unit_free(ant_t *js, sv_code_unit_t *unit) {
   free(unit->blocks);
   free(unit->compile_roots);
   free(unit);
+}
+
+void sv_code_units_drop_realm(ant_t *js, void *realm) {
+  if (!js || !realm) return;
+  sv_code_units_t *u = &js->code_units;
+  size_t w = 0;
+  for (size_t i = 0; i < u->young_len; i++) {
+    if (u->young_realms[i] == realm) continue;
+    if (w != i) {
+      u->young_values[w] = u->young_values[i];
+      u->young_realms[w] = u->young_realms[i];
+    }
+    w++;
+  }
+  u->young_len = w;
+  for (sv_code_unit_t *unit = u->units; unit; unit = unit->next) {
+    if (unit->realm != realm) continue;
+    unit->realm = NULL;
+    unit->realm_dead = true;
+    unit->immortal = false;
+    unit->gc_epoch = 0;
+  }
 }
 
 void sv_code_units_sweep(ant_t *js, uint64_t epoch) {
@@ -389,7 +418,9 @@ void sv_code_units_destroy(ant_t *js) {
   u->spare_count = 0;
 
   free(u->young_values);
+  free(u->young_realms);
   u->young_values = NULL;
+  u->young_realms = NULL;
   u->young_len = u->young_cap = 0;
 
   free(u->fb_watch);

@@ -4,6 +4,7 @@
 #include "internal.h" // IWYU pragma: keep
 
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 size_t gc_root_scope(ant_t *js) {
@@ -45,6 +46,8 @@ static bool gc_pin_permanent_closure(ant_t *js, ant_value_t value) {
   return true;
 }
 
+const char *gc_pin_origin = "?";
+
 bool gc_pin_permanent(ant_t *js, ant_value_t value) {
   if (!js || !is_tagged(value)) return false;
 
@@ -68,6 +71,10 @@ bool gc_pin_permanent(ant_t *js, ant_value_t value) {
 
   obj->flags.gc_permanent = 1;
   js->permanent_roots[js->permanent_root_len++] = obj;
+  if (getenv("ANT_REALM_TRACE_VERBOSE"))
+    fprintf(stderr, "[pin] %s obj=%p ntag=%u nptr=%p epoch=%llu\n",
+            gc_pin_origin, (void*)obj, (unsigned)obj->native_tag, obj->native_ptr,
+            (unsigned long long)js->gc.epoch);
   
   return true;
 }

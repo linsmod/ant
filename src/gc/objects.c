@@ -22,11 +22,14 @@
 #include "gc/modules.h"
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #ifndef ANT_WASM_EMBED
 #include <setjmp.h>
 #endif
 #include <utarray.h>
+
+const char *gc_mark_phase = "?";
 
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
@@ -400,9 +403,30 @@ static void gc_mark_stack_push(ant_t *js, ant_object_t *obj) {
   js->gc.mark_stack[js->gc.mark_sp++] = obj;
 }
 
+static ant_object_t *gc_scan_owner = NULL;
+
 static inline void gc_grey_obj(ant_t *js, ant_object_t *obj) {
   if (obj->mark_epoch == js->gc.obj_epoch || obj->mark_epoch == ANT_GC_DEAD) return;
   if (js->gc.minor && obj->flags.generation == 1) return;
+  if (js->gc.realm_reach) {
+    const char *vt = getenv("ANT_REALM_TRACE_VERBOSE");
+    if (vt && *vt && *vt != '0') {
+      fprintf(stderr, "[grey] obj=%p parent=%p phase=%s type=%d ntag=%u nptr=%p proto=%p props=%u\n",
+              (void*)obj, (void*)gc_scan_owner, gc_mark_phase, (int)obj->type_tag,
+              (unsigned)obj->native_tag, obj->native_ptr, (void*)vptr(obj->proto),
+              (unsigned)obj->prop_count);
+      if (strcmp(gc_mark_phase, "permanent") == 0 && obj->shape) {
+        uint32_t count = ant_shape_count(obj->shape);
+        for (uint32_t i = 0; i < count && i < obj->prop_count && i < 8; i++) {
+          const ant_shape_prop_t *prop = ant_shape_prop_at(obj->shape, i);
+          ant_value_t pv = ant_object_prop_get_unchecked(obj, i);
+          if (prop && prop->type == ANT_SHAPE_KEY_STRING)
+            fprintf(stderr, "[perm]   %s v=0x%llx\n", prop->key.interned ? prop->key.interned : "?",
+                    (unsigned long long)pv);
+        }
+      }
+    }
+  }
   obj->mark_epoch = js->gc.obj_epoch;
   gc_mark_stack_push(js, obj);
 }
@@ -598,7 +622,15 @@ void gc_mark_closure(ant_t *js, sv_closure_t *c) {
   c->gc_epoch = js->gc.epoch;
   
   if (js->weak_gc.pending_active) gc_weak_key_marked(js, mkref(kTypeFunction, c));
-  if (js->gc.realm_reach && c->func) ant_realm_reach(js, c->func->realm, gc_mark_value);
+  if (js->gc.realm_reach && c->func) {
+    const char *rt = getenv("ANT_REALM_TRACE");
+    if (rt && *rt && *rt != '0' && c->func->realm && c->func->realm != js->realm) {
+      const char *fname = c->func->debug ? c->func->debug->name : NULL;
+      fprintf(stderr, "[reach] closure %p func=%p realm=%p name=%s phase=%s\n",
+              (void*)c, (void*)c->func, (void*)c->func->realm, fname ? fname : "?", gc_mark_phase);
+    }
+    ant_realm_reach(js, c->func->realm, gc_mark_value);
+  }
   
   gc_mark_func(js, c->func);
   if (c->func_obj) gc_mark_value(js, c->func_obj);
@@ -644,18 +676,31 @@ void gc_mark_value(ant_t *js, ant_value_t v) {
 
   if (!((1u << t) & GC_OBJ_TYPE_MASK)) {
     if (t == kTypeFunctionInfo) gc_mark_func(js, (sv_func_t *)vptr(v));
-    else if (t == kTypeBuiltin && js->gc.realm_reach)
-      ant_realm_reach(js, ant_cfunc_meta_realm((const ant_cfunc_meta_t *)vptr(v)), gc_mark_value);
+    else if (t == kTypeBuiltin && js->gc.realm_reach) {
+      const ant_cfunc_meta_t *meta = (const ant_cfunc_meta_t *)vptr(v);
+      ant_realm_t *realm = ant_cfunc_meta_realm(meta);
+      const char *rt = getenv("ANT_REALM_TRACE");
+      if (rt && *rt && *rt != '0' && realm && realm != js->realm)
+        fprintf(stderr, "[reach] builtin %p realm=%p name=%s phase=%s\n",
+                (void*)vptr(v), (void*)realm, meta && meta->name ? meta->name : "?", gc_mark_phase);
+      ant_realm_reach(js, realm, gc_mark_value);
+    }
     return;
   }
   
   ant_object_t *obj = (ant_object_t *)vptr(v);
   if (!fixed_arena_holds_offset(&js->obj_arena, vdata(v), obj)) return;
-  
+  if (js->gc.realm_reach && strcmp(gc_mark_phase, "drain") != 0) {
+    const char *vt = getenv("ANT_REALM_TRACE_VERBOSE");
+    if (vt && *vt && *vt != '0')
+      fprintf(stderr, "[rootgrey] obj=%p type=%d phase=%s\n", (void*)obj, (int)obj->type_tag, gc_mark_phase);
+  }
   gc_grey_obj(js, obj);
 }
 
 static void gc_scan_obj(ant_t *js, ant_object_t *obj) {
+  ant_object_t *saved_owner = gc_scan_owner;
+  gc_scan_owner = obj;
   ant_gc_shapes_mark(js, obj->shape);
   gc_mark_value(js, obj->proto);
 
@@ -765,6 +810,7 @@ static void gc_scan_obj(ant_t *js, ant_object_t *obj) {
     gc_mark_eventemitter_object(js, value, gc_mark_value);
     gc_mark_stream_object(js, value, gc_mark_value);
   }
+  gc_scan_owner = saved_owner;
 }
 
 static void gc_drain_mark_stack(ant_t *js) {
@@ -1155,13 +1201,24 @@ static void gc_mark_code_unit_root(ant_t *js, sv_code_unit_t *unit) {
 static void gc_mark_code_units(ant_t *js) {
   sv_code_units_t *u = &js->code_units;
 
-  for (sv_code_unit_t *unit = u->pinned; unit; unit = unit->pinned_next)
+  for (sv_code_unit_t *unit = u->pinned; unit; unit = unit->pinned_next) {
+    if (unit->realm_dead) continue;
+    if (unit->realm && ((ant_realm_t *)unit->realm)->disposed) continue;
     gc_mark_code_unit_root(js, unit);
+  }
 
-  if (!js->gc.minor) for (sv_code_unit_t *unit = u->units; unit; unit = unit->next)
-    if (unit->immortal && !unit->pins) gc_mark_code_unit(js, unit);
+  if (!js->gc.minor) for (sv_code_unit_t *unit = u->units; unit; unit = unit->next) {
+    if (!unit->immortal || unit->pins) continue;
+    if (unit->realm_dead) continue;
+    if (unit->realm && ((ant_realm_t *)unit->realm)->disposed) continue;
+    gc_mark_code_unit(js, unit);
+  }
 
-  for (size_t i = 0; i < u->young_len; i++) gc_mark_value(js, u->young_values[i]);
+  for (size_t i = 0; i < u->young_len; i++) {
+    void *yr = u->young_realms ? u->young_realms[i] : NULL;
+    if (yr && ((ant_realm_t *)yr)->disposed) continue;
+    gc_mark_value(js, u->young_values[i]);
+  }
 }
 
 static void gc_mark_permanent_roots(ant_t *js) {
@@ -1180,28 +1237,36 @@ static void gc_grey_pending_promises(ant_t *js, ant_object_t *head) {
 }
 
 static void gc_mark_roots(ant_t *js) {
+  gc_mark_phase = "vm_stack";
   gc_scan_vm_stack(js, js->vm);
 
   for (coroutine_t *c = js->active_async_coro; c; c = c->active_parent) 
     gc_mark_coroutine(js, c);
 
+  gc_mark_phase = "global";
   gc_mark_value(js, js->global);
   gc_mark_value(js, js->global_this);
   gc_mark_value(js, js->global_sandbox);
+  gc_mark_phase = "realm_mark";
   ant_realm_mark(js, gc_mark_value);
 
+  gc_mark_phase = "global_lexicals";
   for (uint32_t i = 0; i < js->global_lexical_count; i++)
     gc_mark_value(js, js->global_lexicals[i].value);
 
+  gc_mark_phase = "primordials";
   gc_mark_value(js, js->Ant);
   gc_mark_value(js, js->primordials);
 
+  gc_mark_phase = "primordial_values";
   for (size_t i = 0; i < ANT_PRIMORDIAL_COUNT; i++)
     gc_mark_value(js, js->primordial_values[i]);
     
+  gc_mark_phase = "math";
   for (int i = 0; i < ANT_MATH_INTRINSIC_COUNT; i++) 
     gc_mark_value(js, js->sym.math_fns[i]);
 
+  gc_mark_phase = "modules";
   gc_mark_value(js, js->modules.cjs.cache);
   gc_mark_value(js, js->modules.cjs.parent);
   gc_mark_value(js, js->modules.cjs.main);
@@ -1240,67 +1305,106 @@ static void gc_mark_roots(ant_t *js) {
   gc_mark_value(js, js->sym.async_generator_proto);
   gc_mark_value(js, js->sym.async_iterator_proto);
   
+  gc_mark_phase = "sym";
   gc_mark_value(js, js->this_val);
   gc_mark_value(js, js->current_func);
   gc_mark_value(js, js->exception);
   gc_mark_value(js, js->exception_oom);
   gc_mark_value(js, js->length_str);
 
+  gc_mark_phase = "module_stack";
   for (ant_module_t *ctx = js->modules.module_stack; ctx; ctx = ctx->prev) {
     gc_mark_value(js, ctx->module_ns);
     gc_mark_value(js, ctx->module_ctx);
     gc_mark_value(js, ctx->prev_import_meta_prop);
   }
 
+  gc_mark_phase = "pending_rejections";
   for (size_t i = 0; i < js->pending_rejections.len; i++)
     gc_mark_value(js, js->pending_rejections.items[i]);
 
+  gc_mark_phase = "cfunc_promoted";
   if (js->cfunc_promoted.entries) for (uint32_t i = 0; i <= js->cfunc_promoted.mask; i++)
     if (js->cfunc_promoted.entries[i].key_a) gc_mark_value(js, js->cfunc_promoted.entries[i].value);
 
+  gc_mark_phase = "weak";
   gc_weak_mark_kept_alive(js, gc_mark_value);
+  gc_mark_phase = "visit_roots";
   gc_visit_roots(js, gc_mark_value);
+  gc_mark_phase = "permanent";
   gc_mark_permanent_roots(js);
+  gc_mark_phase = "code_units";
   gc_mark_code_units(js);
+  gc_mark_phase = "timers";
   gc_mark_timers(js, gc_mark_value);
+  gc_mark_phase = "cron";
   gc_mark_cron(js, gc_mark_value);
+  gc_mark_phase = "atomics";
   gc_mark_atomics(js, gc_mark_value);
+  gc_mark_phase = "fetch";
   gc_mark_fetch(js, gc_mark_value);
+  gc_mark_phase = "fs";
   gc_mark_fs(js, gc_mark_value);
+  gc_mark_phase = "child_process";
   gc_mark_child_process(js, gc_mark_value);
+  gc_mark_phase = "dns";
   gc_mark_dns(js, gc_mark_value);
+  gc_mark_phase = "readline";
   gc_mark_readline(js, gc_mark_value);
+  gc_mark_phase = "process";
   gc_mark_process(js, gc_mark_value);
+  gc_mark_phase = "navigator";
   gc_mark_navigator(js, gc_mark_value);
+  gc_mark_phase = "message_ports";
   gc_mark_message_ports(js, gc_mark_value);
+  gc_mark_phase = "net";
   gc_mark_net(js, gc_mark_value);
+  gc_mark_phase = "tls";
   gc_mark_tls(js, gc_mark_value);
+  gc_mark_phase = "server";
   gc_mark_server(js, gc_mark_value);
+  gc_mark_phase = "websocket";
   gc_mark_websocket(js, gc_mark_value);
+  gc_mark_phase = "eventsource";
   gc_mark_eventsource(js, gc_mark_value);
+  gc_mark_phase = "events";
   gc_mark_events(js, gc_mark_value);
+  gc_mark_phase = "symbols";
   gc_mark_symbols(js, gc_mark_value);
+  gc_mark_phase = "iterators";
   gc_mark_iterators(js, gc_mark_value);
+  gc_mark_phase = "esm";
   gc_mark_esm(js, gc_mark_value);
+  gc_mark_phase = "worker_threads";
   gc_mark_worker_threads(js, gc_mark_value);
+  gc_mark_phase = "isolates";
   gc_mark_isolates(js, gc_mark_value);
+  gc_mark_phase = "sandbox";
   gc_mark_sandbox(js, gc_mark_value);
+  gc_mark_phase = "abort";
   gc_mark_abort(js, gc_mark_value);
+  gc_mark_phase = "wasm";
   gc_mark_wasm(js, gc_mark_value);
+  gc_mark_phase = "napi";
   gc_mark_napi(js, gc_mark_value);
+  gc_mark_phase = "rpc";
   gc_mark_rpc(js, gc_mark_value);
 
+  gc_mark_phase = "pending_promises";
   gc_grey_pending_promises(js, js->pending_promises_young);
   if (!js->gc.minor) gc_grey_pending_promises(js, js->pending_promises_old);
 
+  gc_mark_phase = "scan_stacks";
   gc_scan_current_stack(js);
   gc_scan_other_stacks(js);
 
+  gc_mark_phase = "permanent_objects";
   if (!js->gc.minor) {
     for (ant_object_t *obj = js->permanent_objects; obj; obj = obj->next) 
       gc_scan_obj(js, obj);
   }
 
+  gc_mark_phase = "drain";
   gc_drain_mark_stack(js);
 }
 

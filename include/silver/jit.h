@@ -25,6 +25,7 @@ void sv_jit_init(ant_t *js);
 void sv_jit_destroy(ant_t *js);
 void sv_jit_drop_all_code(ant_t *js);
 void sv_jit_drop_func_code(sv_func_t *func);
+void sv_jit_release_unit(sv_code_unit_t *unit);
 
 static inline void sv_func_note_multi_closure(sv_func_t *func) {
   if (func->multi_closure) return;

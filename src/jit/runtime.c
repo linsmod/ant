@@ -483,6 +483,11 @@ void sv_jit_drop_all_code(ant_t *js) {
   jit_drop_all_code(js->jit_ctx);
 }
 
+void sv_jit_release_unit(sv_code_unit_t *unit) {
+  if (!unit || !unit->js || !unit->js->jit_ctx) return;
+  jit_release_unit(unit->js->jit_ctx, unit);
+}
+
 void sv_jit_arm_interrupts(ant_t *js) {
   if (js->interrupts_armed) return;
   js->interrupts_armed = true;

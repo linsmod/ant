@@ -447,6 +447,25 @@ void jit_drop_all_code(sv_jit_ctx_t *jc) {
   }
 }
 
+void jit_release_unit(sv_jit_ctx_t *jc, sv_code_unit_t *unit) {
+  struct jit_code_registry *reg = jc ? jc->code_registry : NULL;
+  if (!reg || !unit) return;
+  size_t w = 0;
+  for (size_t i = 0; i < reg->len; i++) {
+    jit_code_range_t *r = &reg->ranges[i];
+    if (r->func && r->func->unit == unit) {
+#if JIT_UNWIND_REGISTER
+      jit_deregister_unwind(r);
+#endif
+      free(r->sites);
+      continue;
+    }
+    if (w != i) reg->ranges[w] = *r;
+    w++;
+  }
+  reg->len = w;
+}
+
 void jit_code_registry_destroy(sv_jit_ctx_t *jc) {
   struct jit_code_registry *reg = jc ? jc->code_registry : NULL;
   if (!reg) return;

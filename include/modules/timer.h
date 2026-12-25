@@ -36,6 +36,7 @@ void init_timer_module(ant_t *js);
  * init_timer_module() must have run first. Not part of ant_realm_create():
  * Node's vm contexts intentionally have no timers. */
 void ant_realm_install_timers(ant_t *js);
+void ant_realm_clear_jobs(ant_t *js, ant_realm_t *realm);
 void cleanup_timer_module(ant_t *js);
 void process_microtasks(ant_t *js);
 void process_immediates(ant_t *js);

@@ -50,6 +50,7 @@ void jit_code_info(
 );
 void jit_code_registry_destroy(sv_jit_ctx_t *jc);
 void jit_drop_all_code(sv_jit_ctx_t *jc);
+void jit_release_unit(sv_jit_ctx_t *jc, sv_code_unit_t *unit);
 
 typedef struct {
   int depth;

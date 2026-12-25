@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -9,7 +10,17 @@
 #include "gc/modules.h"
 #include "esm/loader.h"   /* esm_state_free: per-realm module registry */
 #include "silver/call.h"
+#include "silver/code_unit.h"
 #include "silver/jit.h"
+
+static int ant_realm_trace(void) {
+  static int cached = -1;
+  if (cached < 0) {
+    const char *v = getenv("ANT_REALM_TRACE");
+    cached = (v && *v && strcmp(v, "0")) ? 1 : 0;
+  }
+  return cached;
+}
 
 static void realm_save_intrinsics(ant_t *js, ant_realm_t *realm) {
   realm->intrinsics_saved = true;
@@ -185,6 +196,10 @@ void ant_realm_mark(ant_t *js, void (*mark)(ant_t *js, ant_value_t value)) {
 }
 
 void ant_realm_reach_slow(ant_t *js, ant_realm_t *realm, void (*mark)(ant_t *js, ant_value_t value)) {
+  if (ant_realm_trace() && realm != js->realm)
+    fprintf(stderr, "[realm] reach_slow %p main=%d cur=%p epoch=%llu\n",
+            (void*)realm, (int)realm->is_main, (void*)js->realm,
+            (unsigned long long)js->gc.epoch);
   realm->gc_epoch = js->gc.epoch;
   realm_mark_one(js, realm, mark);
 }
@@ -205,6 +220,9 @@ void ant_realm_token_release(ant_realm_token_t *token) {
 }
 
 static void realm_free(ant_t *js, ant_realm_t *realm) {
+  if (ant_realm_trace())
+    fprintf(stderr, "[realm] free %p is_main=%d\n", (void*)realm, (int)realm->is_main);
+  sv_code_units_drop_realm(js, realm);
   if (realm->token) {
     realm->token->realm = NULL;
     ant_realm_token_release(realm->token);
@@ -235,6 +253,18 @@ static void realm_free(ant_t *js, ant_realm_t *realm) {
 }
 
 void ant_realm_collect(ant_t *js) {
+  if (ant_realm_trace()) {
+    int n = 0;
+    for (ant_realm_t *r = js->realms; r; r = r->next) n++;
+    fprintf(stderr, "[realm] gc=%llu minor=%d epoch=%llu count=%d\n",
+            (unsigned long long)js->gc.epoch, (int)js->gc.minor,
+            (unsigned long long)js->gc.epoch, n);
+    for (ant_realm_t *r = js->realms; r; r = r->next)
+      fprintf(stderr, "[realm]   %p main=%d cur=%d jobs=%d dirty=%d gepoch=%llu global=%p\n",
+              (void*)r, (int)r->is_main, (int)(r == js->realm), (int)realm_has_jobs(r),
+              (int)r->gc_dirty, (unsigned long long)r->gc_epoch, (void*)vptr(r->global));
+    fflush(stderr);
+  }
   ant_realm_t *next;
   for (ant_realm_t *realm = js->realms; realm; realm = next) {
     next = realm->next;
