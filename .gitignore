@@ -13,6 +13,10 @@
 *.dylib
 *.dll
 
+# Local antjsb publish output and ad-hoc build logs (generated, not tracked)
+/3rdparty/
+/antbuild.log
+
 /build
 /traces
 /result
