@@ -261,6 +261,36 @@ static ant_value_t js_stats_fn(ant_params_t) {
   js_set(js, alloc, "total", js_mknum((double)alloc_total));
   js_set(js, result, "alloc", alloc);
 
+  /* Committed-vs-live breakdown for the fixed arenas. live bytes above only
+   * count reachable objects; committed is what the OS actually backs and is
+   * the number that shows up in process private bytes. Kept in Ant.stats() so
+   * memory buckets can attribute process private memory to each arena. */
+  ant_value_t arena = Ant_Object_Create(js);
+  {
+    struct { const char *name; const ant_fixed_arena_t *a; } entries[] = {
+      { "obj", &js->obj_arena },
+      { "closure", &js->closure_arena },
+      { "upvalue", &js->upvalue_arena },
+      { "promise", &js->promise_arena },
+    };
+    for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
+      const ant_fixed_arena_t *a = entries[i].a;
+      ant_value_t obj = Ant_Object_Create(js);
+      js_set(js, obj, "committed", js_mknum((double)a->committed));
+      js_set(js, obj, "used", js_mknum((double)fixed_arena_extent(a)));
+      js_set(js, obj, "limit", js_mknum((double)a->limit));
+      js_set(js, obj, "chunks", js_mknum((double)a->chunk_count));
+      js_set(js, obj, "live", js_mknum((double)a->live_count));
+      js_set(js, obj, "chunkBytes", js_mknum((double)a->chunk_bytes));
+      js_set(js, arena, entries[i].name, obj);
+    }
+    size_t arena_committed = js->obj_arena.committed + js->closure_arena.committed
+      + js->upvalue_arena.committed + js->promise_arena.committed;
+    js_set(js, arena, "committed", js_mknum((double)arena_committed));
+    js_set(js, arena, "shapePool", js_mknum((double)js->shapes.heap.pool_len));
+  }
+  js_set(js, result, "arena", arena);
+
   size_t buffer_mem = buffer_get_external_memory(js);
   size_t code_mem = code_arena_get_memory(js);
   size_t parse_mem = parse_arena_get_memory(js);

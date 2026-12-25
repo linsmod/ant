@@ -28,6 +28,14 @@ struct ant_realm {
   microtask_entry_t *microtasks;
   microtask_entry_t *microtasks_tail;
   microtask_entry_t *microtasks_processing;
+  /* Values cached by compiled scripts that have no code unit of their own
+   * (classic top-level scripts, eval): function/object literal templates and
+   * runtime constants referenced by func->constants. Rooted per realm so they
+   * survive collection while the realm runs, and die with the realm instead of
+   * being pinned permanently to the isolate. */
+  ant_value_t *templates;
+  size_t template_len;
+  size_t template_cap;
 
   #define ANT_REALM_FIELD(name) __typeof__(((ant_t *)0)->name) name;
   #include "realm/fields.h"

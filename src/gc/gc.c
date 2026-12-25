@@ -294,6 +294,10 @@ static void gc_clear_remembered_builders(ant_t *js) {
 static void gc_stats_note(int major);
 
 void gc_run(ant_t *js) {
+  static int gc_timing = -1;
+  if (gc_timing < 0) gc_timing = getenv("AGB_GC_TIMING") ? 1 : 0;
+  uint64_t t_rope = 0, t_mark = 0, t_str = 0, t_rp = 0, t_big = 0, t_arr = 0, t_tail = 0;
+  size_t live_before_phase = js->obj_arena.live_count;
   gc_stats_note(1);
   if (__builtin_expect(gc_disabled, 0)) return;
   js->gc_running = true;
@@ -302,6 +306,7 @@ void gc_run(ant_t *js) {
   js->gc.alloc_since_major += gc_young_alloc_bytes(js) + js->gc.pool_alloc + js->gc.code_alloc;
   
   gc_ropes_begin_result_t rope_begin = gc_ropes_begin(js, false);
+  if (gc_timing) t_rope = gc_now_ns() - start_ns;
   ANT_ASSERT(
     rope_begin != GC_ROPES_BEGIN_RETRY_MAJOR,
     "major rope marking cannot request another major"
@@ -313,7 +318,9 @@ void gc_run(ant_t *js) {
   gc_strings_begin(js);
   
   bool conservative = rope_begin == GC_ROPES_BEGIN_CONSERVATIVE_MAJOR;
+  uint64_t mark_start = gc_now_ns();
   uint64_t mark_ns = gc_objects_run(js, conservative ? gc_ropes_mark_conservative_roots : NULL);
+  if (gc_timing) t_mark = gc_now_ns() - mark_start;
   
   gc_clear_remembered_builders(js);
   ant_ic_epoch_bump(js);
@@ -321,10 +328,15 @@ void gc_run(ant_t *js) {
   sv_gf_mega_clear(js);
   sv_ic_polys_release_shapes(js);
 
+  uint64_t phase = gc_now_ns();
   gc_bigints_sweep(js);
+  if (gc_timing) { t_big = gc_now_ns() - phase; phase = gc_now_ns(); }
   gc_strings_sweep(js);
+  if (gc_timing) { t_str = gc_now_ns() - phase; phase = gc_now_ns(); }
   gc_ropes_sweep(js, false);
+  if (gc_timing) { t_rp = gc_now_ns() - phase; phase = gc_now_ns(); }
   gc_array_storage_trim(js);
+  if (gc_timing) { t_arr = gc_now_ns() - phase; phase = gc_now_ns(); }
 
   js->gc.last_live = js->obj_arena.live_count;
   js->old_live_count = js->obj_arena.live_count;
@@ -353,7 +365,16 @@ void gc_run(ant_t *js) {
   js->gc.idle_retry_at = 0;
 
   uint64_t end_ns = gc_now_ns();
+  if (gc_timing) t_tail = end_ns - phase;
   js->gc.major_cost_ns = end_ns - start_ns;
+  if (gc_timing) {
+    fprintf(stderr,
+            "[gctime] total=%.1fms rope=%.1f mark=%.1f big=%.1f str=%.1f ropeSw=%.1f arr=%.1f tail=%.1f live=%zu->%zu\n",
+            (end_ns - start_ns) / 1e6, t_rope / 1e6, t_mark / 1e6,
+            t_big / 1e6, t_str / 1e6, t_rp / 1e6, t_arr / 1e6, t_tail / 1e6,
+            live_before_phase, js->obj_arena.live_count);
+    fflush(stderr);
+  }
   
   gc_adapt_major_interval(
     js, bytes_before, 

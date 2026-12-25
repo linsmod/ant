@@ -60,6 +60,12 @@ AGB_API AntbEngine* antb_engine_create(const void* stack_anchor);
 
 AGB_API void antb_engine_destroy(AntbEngine* engine);
 
+/* Diagnostics: returns the process-wide Ant pointer cage reservation bounds.
+ * Committed pages inside [base, base+size) belong to Ant's cage; process
+ * memory probes use this to separate cage commits from ordinary private
+ * allocations. Returns 1 when the cage is initialized. */
+AGB_API int antb_cage_bounds(uintptr_t* base, size_t* size);
+
 /* ---- realms: one isolate, many globals ---------------------------------- */
 /* A realm is an independent global object with its own intrinsics (Array,
  * Object, ... all differ), its own global lexical scope and its own microtask
@@ -83,6 +89,10 @@ AGB_API AntbRealm* antb_realm_create_main(AntbEngine* engine);
 /* Switches the isolate into `realm`; returns the realm that was current. */
 AGB_API AntbRealm* antb_realm_enter(AntbEngine* engine, AntbRealm* realm);
 AGB_API AntbRealm* antb_realm_current(AntbEngine* engine);
+/* The isolate's main realm (the VM-wide keeper that owns bootstrap globals). */
+AGB_API AntbRealm* antb_realm_main(AntbEngine* engine);
+/* Diagnostic: JSON.stringify(Ant.stats()) evaluated in the keeper main realm. */
+AGB_API char* antb_stats_json(AntbEngine* engine);
 /* The realm's global object (the `window` of that frame). */
 AGB_API AntbValue* antb_realm_global(AntbEngine* engine, AntbRealm* realm);
 /* Frees realms that nothing references any more (after antb_gc()). */
@@ -581,6 +591,8 @@ AGB_API AntbValue* antb_make_promise(AntbEngine* engine,
 typedef void (*AntbFinalizerFn)(void* user);
 AGB_API void antb_set_finalizer(AntbValue* obj, AntbFinalizerFn fn, void* user);
 
+AGB_API AntbValue* antb_retain_at(const AntbValue* value, int line);
+
 /* ---- host compat: gc ---------------------------------------------------- */
 /* 0 stops automatic collection for the whole process (the engine's own heap is
  * still freed by antb_engine_destroy). 1 restores the default schedule. */
@@ -598,3 +610,7 @@ AGB_API const char* antb_last_error(const AntbEngine* engine);
 #endif
 
 #endif /* ANT_BRIDGE_H */
+
+#ifndef ANTB_NO_RETAIN_MACRO
+#define antb_retain(v) antb_retain_at((v), __LINE__)
+#endif

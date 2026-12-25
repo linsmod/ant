@@ -5,6 +5,7 @@
 #include "cage.h"
 #include "runtime.h"
 #include "gc/roots.h"
+#include "realm.h"
 #include "shapes.h"
 #include "utils.h"
 
@@ -207,7 +208,26 @@ bool sv_code_unit_root(ant_t *js, ant_value_t value) {
 }
 
 bool sv_code_unit_retain_template(ant_t *js, sv_func_t *func, ant_value_t value) {
-  if (!func || !func->unit) return gc_pin_permanent(js, value);
+  if (!func || !func->unit) {
+    /* A classic top-level script / eval has no code unit. Its cached literal
+     * templates and runtime constants (func->constants) still have to survive
+     * GC while the script's realm runs, but pinning them permanently roots
+     * the whole realm for the lifetime of the engine. Keep them on the
+     * current realm instead: realm_mark_one() traces them and realm_free()
+     * drops the list when the document is torn down. */
+    ant_realm_t *realm = js ? js->realm : NULL;
+
+    if (!realm) return false;
+    if (realm->template_len >= realm->template_cap) {
+      size_t cap = realm->template_cap ? realm->template_cap * 2 : 16;
+      ant_value_t *next = realloc(realm->templates, cap * sizeof(*next));
+      if (!next) return false;
+      realm->templates = next;
+      realm->template_cap = cap;
+    }
+    realm->templates[realm->template_len++] = value;
+    return true;
+  }
 
   sv_code_units_t *u = &js->code_units;
   if (u->young_len == u->young_cap) {

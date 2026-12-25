@@ -4,6 +4,7 @@
  */
 
 #include "AntBridge.h"
+#undef antb_retain
 
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +36,7 @@ static AntbEngine* agbCEngineForJs(ant_t* js);
 #include "gc/roots.h"   /* gc_register_root: keep wrapper objects alive */
 #include "gc.h"         /* gc_run: forced collection in tests */
 #include "interrupt.h"  /* sv_jit_arm_interrupts: arming happens in antb_engine_create only */
+#include "cage.h"       /* ant_cage_base_address / ant_cage_reserved_size diagnostics */
 
 /* Optional host-provided diagnostics. The bridge must not include the
  * embedder's logging header: antjsb is built inside the ant tree. */
@@ -198,6 +200,13 @@ static void copy_cstr(AntbEngine* e, const char* what, ant_value_t v)
 static void agbReleaseEngineWrappers(AntbEngine* engine);
 static void agbReleaseEngineClasses(AntbEngine* engine);
 static void agbReleaseEngineMethods(AntbEngine* engine);
+
+int antb_cage_bounds(uintptr_t* base, size_t* size)
+{
+    if (base) *base = ant_cage_base_address;
+    if (size) *size = ant_cage_reserved_size;
+    return ant_cage_base_address != 0;
+}
 
 AntbEngine* antb_engine_create(const void* stack_anchor)
 {
@@ -687,6 +696,39 @@ AntbRealm* antb_realm_current(AntbEngine* engine)
     return (AntbRealm*)engine->js->realm;
 }
 
+AntbRealm* antb_realm_main(AntbEngine* engine)
+{
+    if (!engine || !engine->js)
+        return NULL;
+
+    return (AntbRealm*)engine->js->main_realm;
+}
+
+char* antb_stats_json(AntbEngine* engine)
+{
+    AntbRealm* main;
+    AntbRealm* prev;
+    AntbValue* r;
+    char* out = NULL;
+    char* err = NULL;
+    const char* script = "JSON.stringify(Ant.stats())";
+
+    if (!engine || !engine->js)
+        return NULL;
+    main = antb_realm_main(engine);
+    if (!main)
+        return NULL;
+    prev = antb_realm_enter(engine, main);
+    r = antb_eval(engine, script, (int)strlen(script), &err);
+    if (r) {
+        out = antb_to_utf8(r);
+        antb_value_release(r);
+    }
+    if (err)
+        antb_free(err);
+    antb_realm_enter(engine, prev);
+    return out;
+}
 AntbValue* antb_realm_global(AntbEngine* engine, AntbRealm* realm)
 {
     ant_realm_t* r = (ant_realm_t*)realm;
@@ -943,7 +985,16 @@ static void agbPinAdd(ant_t* js, ant_value_t v)
         g_pins[i].count = 1;
         g_pins[i].used  = 1;
     }
-    gc_pin_origin = "antb_pin";
+    {
+        extern int g_antb_retain_line;
+        if (g_antb_retain_line > 0) {
+            static char site[64];
+            snprintf(site, sizeof(site), "antb_pin@%d", g_antb_retain_line);
+            gc_pin_origin = site;
+        } else {
+            gc_pin_origin = "antb_pin";
+        }
+    }
     gc_pin_permanent(js, v);
 }
 
@@ -1012,6 +1063,8 @@ void antb_release(AntbValue* value)
         agbPinDel(value->js, value->v);
     free(value);
 }
+
+int g_antb_retain_line = 0;
 
 AntbValue* antb_retain(const AntbValue* value)
 {
@@ -4822,4 +4875,11 @@ void antb_set_gc_enabled(AntbEngine* engine, int enabled)
 {
     (void)engine;
     gc_disabled = enabled ? false : true;
+}
+
+AntbValue* antb_retain_at(const AntbValue* value, int line) {
+    g_antb_retain_line = line;
+    AntbValue* out = (antb_retain)(value);
+    g_antb_retain_line = 0;
+    return out;
 }

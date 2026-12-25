@@ -2,6 +2,7 @@
 #include "gc/roots.h"
 #include "esm/library.h"
 #include "internal.h" // IWYU pragma: keep
+#include "silver/engine.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -26,6 +27,8 @@ bool gc_push_root(ant_t *js, ant_value_t *slot) {
   return true;
 }
 
+extern const char *gc_pin_origin;
+
 /* Closures are not ant_object_t: they live in the closure arena and are swept
  * by mark epoch, so they need their own permanent list (and their function
  * object, which gc_mark_closure() reaches, is kept alive with them). */
@@ -43,6 +46,13 @@ static bool gc_pin_permanent_closure(ant_t *js, ant_value_t value) {
   }
 
   js->permanent_values[js->permanent_value_len++] = value;
+  if (getenv("ANT_REALM_TRACE")) {
+    sv_closure_t *pc = (sv_closure_t *)vptr(value);
+    int pline = (pc && pc->func && pc->func->debug) ? pc->func->debug->source_line : -1;
+    const char *psrc = (pc && pc->func && pc->func->debug && pc->func->debug->source) ? pc->func->debug->source : "";
+    fprintf(stderr, "[pinfun] origin=%s val=0x%llx js=%p line=%d src=%.120s\n",
+            gc_pin_origin, (unsigned long long)value, (void*)js, pline, psrc);
+  }
   return true;
 }
 
@@ -71,6 +81,9 @@ bool gc_pin_permanent(ant_t *js, ant_value_t value) {
 
   obj->flags.gc_permanent = 1;
   js->permanent_roots[js->permanent_root_len++] = obj;
+  if (getenv("ANT_REALM_TRACE"))
+    fprintf(stderr, "[pinobj] origin=%s obj=%p ntag=%u nptr=%p js=%p\n",
+            gc_pin_origin, (void*)obj, (unsigned)obj->native_tag, obj->native_ptr, (void*)js);
   if (getenv("ANT_REALM_TRACE_VERBOSE"))
     fprintf(stderr, "[pin] %s obj=%p ntag=%u nptr=%p epoch=%llu\n",
             gc_pin_origin, (void*)obj, (unsigned)obj->native_tag, obj->native_ptr,
@@ -92,6 +105,7 @@ bool gc_unpin_permanent(ant_t *js, ant_value_t value) {
       if (js->permanent_values[i] != value) continue;
       js->permanent_values[i] = js->permanent_values[js->permanent_value_len - 1];
       js->permanent_value_len--;
+      if (getenv("ANT_REALM_TRACE")) fprintf(stderr, "[unpin] val=0x%llx js=%p len=%zu\n", (unsigned long long)value, (void*)js, js->permanent_value_len);
       return true;
     }
     return false;

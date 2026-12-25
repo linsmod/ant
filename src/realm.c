@@ -140,7 +140,14 @@ static void realm_mark_one(ant_t *js, ant_realm_t *realm, void (*mark)(ant_t *js
   realm->gc_dirty = false;
   realm_mark_map(js, &realm->cfunc_promoted, mark);
   realm_mark_map(js, &realm->vm_scripts, mark);
-  if (realm == js->realm) return;
+  if (realm == js->realm) {
+    for (size_t i = 0; i < realm->template_len; i++)
+      mark(js, realm->templates[i]);
+    return;
+  }
+
+  for (size_t i = 0; i < realm->template_len; i++)
+    mark(js, realm->templates[i]);
 
   mark(js, realm->global);
   mark(js, realm->global_this);
@@ -229,6 +236,7 @@ static void realm_free(ant_t *js, ant_realm_t *realm) {
   }
   
   if (realm != js->realm) {
+    free(realm->templates);
     free(realm->global_lexicals);
     free(realm->global_lexical_index);
     free(realm->iterators.entries);

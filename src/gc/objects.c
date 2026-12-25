@@ -405,12 +405,33 @@ static void gc_mark_stack_push(ant_t *js, ant_object_t *obj) {
 
 static ant_object_t *gc_scan_owner = NULL;
 
+/* These diagnostics are checked for every marked object/value while a second
+ * realm exists. Windows getenv() walks the process environment linearly, so
+ * calling it per object turned a 20ms major GC into 4s on 800k-object heaps.
+ * Cache the flags once per process. */
+static int gc_realm_trace_verbose(void) {
+  static int enabled = -1;
+  if (enabled < 0) {
+    const char *v = getenv("ANT_REALM_TRACE_VERBOSE");
+    enabled = (v && *v && *v != '0') ? 1 : 0;
+  }
+  return enabled;
+}
+
+static int gc_realm_trace_enabled(void) {
+  static int enabled = -1;
+  if (enabled < 0) {
+    const char *v = getenv("ANT_REALM_TRACE");
+    enabled = (v && *v && *v != '0') ? 1 : 0;
+  }
+  return enabled;
+}
+
 static inline void gc_grey_obj(ant_t *js, ant_object_t *obj) {
   if (obj->mark_epoch == js->gc.obj_epoch || obj->mark_epoch == ANT_GC_DEAD) return;
   if (js->gc.minor && obj->flags.generation == 1) return;
-  if (js->gc.realm_reach) {
-    const char *vt = getenv("ANT_REALM_TRACE_VERBOSE");
-    if (vt && *vt && *vt != '0') {
+  if (js->gc.realm_reach && gc_realm_trace_verbose()) {
+    {
       fprintf(stderr, "[grey] obj=%p parent=%p phase=%s type=%d ntag=%u nptr=%p proto=%p props=%u\n",
               (void*)obj, (void*)gc_scan_owner, gc_mark_phase, (int)obj->type_tag,
               (unsigned)obj->native_tag, obj->native_ptr, (void*)vptr(obj->proto),
@@ -623,11 +644,17 @@ void gc_mark_closure(ant_t *js, sv_closure_t *c) {
   
   if (js->weak_gc.pending_active) gc_weak_key_marked(js, mkref(kTypeFunction, c));
   if (js->gc.realm_reach && c->func) {
-    const char *rt = getenv("ANT_REALM_TRACE");
-    if (rt && *rt && *rt != '0' && c->func->realm && c->func->realm != js->realm) {
+    if (gc_realm_trace_enabled() && c->func->realm && c->func->realm != js->realm) {
       const char *fname = c->func->debug ? c->func->debug->name : NULL;
-      fprintf(stderr, "[reach] closure %p func=%p realm=%p name=%s phase=%s\n",
-              (void*)c, (void*)c->func, (void*)c->func->realm, fname ? fname : "?", gc_mark_phase);
+      {
+        int sline = c->func->debug ? c->func->debug->source_line : -1;
+        const char *ssrc = (c->func->debug && c->func->debug->source) ? c->func->debug->source : "";
+        fprintf(stderr, "[reach] closure %p func=%p realm=%p name=%s phase=%s owner=%p otype=%d props=%u ntag=%u line=%d src=%.60s\n",
+                (void*)c, (void*)c->func, (void*)c->func->realm, fname ? fname : "?", gc_mark_phase,
+                (void*)gc_scan_owner, gc_scan_owner ? (int)gc_scan_owner->type_tag : -1,
+                gc_scan_owner ? (unsigned)gc_scan_owner->prop_count : 0,
+                gc_scan_owner ? (unsigned)gc_scan_owner->native_tag : 0, sline, ssrc);
+      }
     }
     ant_realm_reach(js, c->func->realm, gc_mark_value);
   }
@@ -679,10 +706,45 @@ void gc_mark_value(ant_t *js, ant_value_t v) {
     else if (t == kTypeBuiltin && js->gc.realm_reach) {
       const ant_cfunc_meta_t *meta = (const ant_cfunc_meta_t *)vptr(v);
       ant_realm_t *realm = ant_cfunc_meta_realm(meta);
-      const char *rt = getenv("ANT_REALM_TRACE");
-      if (rt && *rt && *rt != '0' && realm && realm != js->realm)
-        fprintf(stderr, "[reach] builtin %p realm=%p name=%s phase=%s\n",
-                (void*)vptr(v), (void*)realm, meta && meta->name ? meta->name : "?", gc_mark_phase);
+      if (gc_realm_trace_enabled() && realm && realm != js->realm) {
+        const char *owner_key = NULL;
+        if (gc_scan_owner && gc_scan_owner->shape) {
+          uint32_t oc = ant_shape_count(gc_scan_owner->shape);
+          for (uint32_t i = 0; i < oc && i < gc_scan_owner->prop_count; i++) {
+            if (ant_object_prop_get_unchecked(gc_scan_owner, i) != v) continue;
+            const ant_shape_prop_t *p = ant_shape_prop_at(gc_scan_owner->shape, i);
+            if (p && p->type == ANT_SHAPE_KEY_STRING) owner_key = p->key.interned;
+            break;
+          }
+          if (getenv("ANT_REALM_OWNER_DUMP")) {
+            int in_perm = 0;
+            for (size_t pi = 0; pi < js->permanent_root_len; pi++)
+              if (js->permanent_roots[pi] == gc_scan_owner) in_perm = 1;
+            fprintf(stderr, "[owner] %p shape=%p oc=%u props=%u extra=%p flags=0x%x perm=%d args=%d proto=%p:\n",
+                    (void*)gc_scan_owner, (void*)gc_scan_owner->shape, oc,
+                    (unsigned)gc_scan_owner->prop_count, (void*)ant_object_extra_slots(gc_scan_owner, &(uint8_t){0}),
+                    (unsigned)gc_scan_owner->flags.raw, in_perm,
+                    (int)gc_scan_owner->flags.arguments_object,
+                    (void*)vptr(gc_scan_owner->proto));
+            for (uint32_t i = 0; i < oc && i < gc_scan_owner->prop_count; i++) {
+              const ant_shape_prop_t *p = ant_shape_prop_at(gc_scan_owner->shape, i);
+              ant_value_t pv = ant_object_prop_get_unchecked(gc_scan_owner, i);
+              if (p && p->type == ANT_SHAPE_KEY_STRING)
+                fprintf(stderr, "[owner]   %s type=%llu raw=0x%llx\n", p->key.interned ? p->key.interned : "?",
+                        (unsigned long long)vtype(pv), (unsigned long long)pv);
+              else if (p)
+                fprintf(stderr, "[owner]   <sym> type=%llu raw=0x%llx\n",
+                        (unsigned long long)vtype(pv), (unsigned long long)pv);
+            }
+          }
+        }
+        fprintf(stderr, "[reach] builtin %p realm=%p name=%s phase=%s owner=%p otype=%d props=%u ntag=%u key=%s\n",
+                (void*)vptr(v), (void*)realm, meta && meta->name ? meta->name : "?", gc_mark_phase,
+                (void*)gc_scan_owner, gc_scan_owner ? (int)gc_scan_owner->type_tag : -1,
+                gc_scan_owner ? (unsigned)gc_scan_owner->prop_count : 0,
+                gc_scan_owner ? (unsigned)gc_scan_owner->native_tag : 0,
+                owner_key ? owner_key : "?");
+      }
       ant_realm_reach(js, realm, gc_mark_value);
     }
     return;
@@ -690,10 +752,34 @@ void gc_mark_value(ant_t *js, ant_value_t v) {
   
   ant_object_t *obj = (ant_object_t *)vptr(v);
   if (!fixed_arena_holds_offset(&js->obj_arena, vdata(v), obj)) return;
-  if (js->gc.realm_reach && strcmp(gc_mark_phase, "drain") != 0) {
-    const char *vt = getenv("ANT_REALM_TRACE_VERBOSE");
-    if (vt && *vt && *vt != '0')
-      fprintf(stderr, "[rootgrey] obj=%p type=%d phase=%s\n", (void*)obj, (int)obj->type_tag, gc_mark_phase);
+  if (js->gc.realm_reach && gc_realm_trace_verbose() && strcmp(gc_mark_phase, "drain") != 0) {
+    fprintf(stderr, "[rootgrey] obj=%p type=%d phase=%s\n", (void*)obj, (int)obj->type_tag, gc_mark_phase);
+  }
+  {
+    static int gc_obj_trace_flag = -1;
+    if (gc_obj_trace_flag < 0) gc_obj_trace_flag = getenv("ANT_GC_OBJ_TRACE") != NULL;
+    if (gc_obj_trace_flag && obj->mark_epoch != js->gc.obj_epoch) {
+      for (ant_realm_t *rr = js->realms; rr; rr = rr->next) {
+        if (rr == js->realm || rr->is_main) continue;
+        if (rr->sym.object_proto && vptr(rr->sym.object_proto) == obj) {
+          fprintf(stderr, "[markobj] obj=%p realm=%p parent=%p ptype=%d pprops=%u phase=%s\n",
+                  (void*)obj, (void*)rr, (void*)gc_scan_owner,
+                  gc_scan_owner ? (int)gc_scan_owner->type_tag : -1,
+                  gc_scan_owner ? (unsigned)gc_scan_owner->prop_count : 0, gc_mark_phase);
+          if (gc_scan_owner) {
+            uint32_t oc = ant_shape_count(gc_scan_owner->shape);
+            for (uint32_t i = 0; i < oc && i < gc_scan_owner->prop_count; i++) {
+              const ant_shape_prop_t *shp = ant_shape_prop_at(gc_scan_owner->shape, i);
+              if (shp && shp->type == ANT_SHAPE_KEY_STRING)
+                fprintf(stderr, "[markobj]   parent.%s = 0x%llx\n",
+                        shp->key.interned ? shp->key.interned : "?",
+                        (unsigned long long)ant_object_prop_get_unchecked(gc_scan_owner, i));
+            }
+          }
+          break;
+        }
+      }
+    }
   }
   gc_grey_obj(js, obj);
 }
