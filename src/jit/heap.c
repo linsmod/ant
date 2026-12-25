@@ -9,7 +9,7 @@
 #define JIT_HEAP_FINE_MAX 4096
 #define JIT_HEAP_FINE_CLASSES (JIT_HEAP_FINE_MAX / JIT_HEAP_ALIGN)
 
-static const uint32_t jit_heap_coarse[] = {8192, 16384, 32768};
+static const uint32_t jit_heap_coarse[] = {8192};
 #define JIT_HEAP_COARSE_CLASSES (sizeof(jit_heap_coarse) / sizeof(jit_heap_coarse[0]))
 
 #define JIT_HEAP_CLASSES (JIT_HEAP_FINE_CLASSES + JIT_HEAP_COARSE_CLASSES)
@@ -244,13 +244,21 @@ void jit_heap_release(MIR_heap_t h) {
   if (!h) return;
   if (getenv("ANT_JIT_TRACE")) {
     size_t empty = 0, avail = 0, full = 0, avail_live = 0, full_live = 0;
+    size_t map_reserved = 0, map_committed = 0;
     for (size_t cls = 0; cls < JIT_HEAP_CLASSES; cls++) {
       for (jit_heap_chunk_t *c = h->avail[cls]; c; c = c->next) { avail++; avail_live += c->live; }
       for (jit_heap_chunk_t *c = h->full[cls]; c; c = c->next) { full++; full_live += c->live; }
     }
     for (jit_heap_chunk_t *c = h->empty; c; c = c->next) empty++;
-    fprintf(stderr, "[jit] release empty=%zu avail=%zu(live=%zu) full=%zu(live=%zu) maps=%zu\n",
-      empty, avail, avail_live, full, full_live, h->map_count);
+    for (size_t i = 0; i < h->map_count; i++) {
+      map_reserved += h->maps[i].size;
+      map_committed += h->maps[i].committed;
+    }
+    fprintf(stderr, "[jit] release empty=%zu (%zuKB) avail=%zu(live=%zu, %zuKB) full=%zu(live=%zu, %zuKB) maps=%zu(reserved %zuKB, committed %zuKB)\n",
+      empty, empty * (JIT_HEAP_CHUNK_SIZE / 1024),
+      avail, avail_live, avail * (JIT_HEAP_CHUNK_SIZE / 1024),
+      full, full_live, full * (JIT_HEAP_CHUNK_SIZE / 1024),
+      h->map_count, map_reserved / 1024, map_committed / 1024);
   }
   jit_heap_chunk_t *c, *next;
   for (c = h->empty; c != NULL; c = next) {

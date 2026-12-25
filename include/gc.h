@@ -19,7 +19,7 @@ static constexpr size_t GC_CLOSURE_NURSERY_THRESHOLD = 131072;
 static constexpr size_t GC_CLOSURE_PROMOTED_MAJOR = 262144;
 
 static constexpr size_t GC_CLOSURE_MAJOR_GROWTH = 16u * 1024u * 1024u;
-static constexpr size_t GC_POOL_PRESSURE_FLOOR = 8u * 1024u * 1024u;
+static constexpr size_t GC_POOL_PRESSURE_FLOOR = 2u * 1024u * 1024u;
 static constexpr size_t GC_ROPE_NURSERY_THRESHOLD = 8u * 1024u * 1024u;
 static constexpr size_t GC_ARRAY_GROWTH_FLOOR = 16u * 1024u * 1024u;
 static constexpr size_t GC_OFFHEAP_NURSERY_THRESHOLD = 8u * 1024u * 1024u;

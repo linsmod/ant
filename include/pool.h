@@ -23,9 +23,9 @@ struct ant_pool_block {
   uint8_t data[];
 };
 
-static constexpr size_t ANT_POOL_ROPE_BLOCK_SIZE   = 64u * 1024u;
-static constexpr size_t ANT_POOL_SYMBOL_BLOCK_SIZE = 32u * 1024u;
-static constexpr size_t ANT_POOL_BIGINT_BLOCK_SIZE = 64u * 1024u;
+static constexpr size_t ANT_POOL_ROPE_BLOCK_SIZE   = 8u * 1024u;
+static constexpr size_t ANT_POOL_SYMBOL_BLOCK_SIZE = 4u * 1024u;
+static constexpr size_t ANT_POOL_BIGINT_BLOCK_SIZE = 8u * 1024u;
 static constexpr size_t ANT_POOL_STRING_BLOCK_SIZE = 128u * 1024u;
 
 static constexpr uint16_t ANT_ROPE_FLAG_YOUNG = 1u;

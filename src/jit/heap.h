@@ -6,7 +6,7 @@
 #include <stdbool.h>
 #include <mir-alloc.h>
 
-#define JIT_HEAP_CHUNK_SIZE (1u << 16)
+#define JIT_HEAP_CHUNK_SIZE (1u << 14)
 
 typedef struct jit_heap_chunk {
   uint64_t magic;

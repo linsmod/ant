@@ -248,9 +248,11 @@ static void *string_pool_alloc(ant_t *js, size_t size, size_t align) {
     ant_pool_bucket_t *bucket = &pool->classes[class_idx];
     
     if (bucket->block_size == 0) {
-      size_t bucket_block_size = pool->block_size;
-      size_t min_block = class_size * pool_class_block_items(class_size);
-      if (bucket_block_size < min_block) bucket_block_size = min_block;
+      /* Start each size class with one class worth of items instead of the
+       * full 128KB pool block: sparse classes then commit a few KB instead of
+       * 128KB. Busy classes just take more blocks; cap at the pool's block. */
+      size_t bucket_block_size = class_size * pool_class_block_items(class_size);
+      if (bucket_block_size > pool->block_size) bucket_block_size = pool->block_size;
       bucket->block_size = bucket_block_size;
     }
     
@@ -333,9 +335,8 @@ void *js_type_alloc(ant_t *js, ant_alloc_kind_t kind, size_t size, size_t align)
     size_t class_size = g_size_classes[class_idx];
     ant_pool_bucket_t *bucket = &class_pool->classes[class_idx];
     if (bucket->block_size == 0) {
-      size_t bucket_block_size = pool->block_size;
-      size_t min_block = class_size * pool_class_block_items(class_size);
-      if (bucket_block_size < min_block) bucket_block_size = min_block;
+      size_t bucket_block_size = class_size * pool_class_block_items(class_size);
+      if (bucket_block_size > pool->block_size) bucket_block_size = pool->block_size;
       bucket->block_size = bucket_block_size;
     }
     void *fast = pool_bucket_alloc_fast(bucket, class_size, align);

@@ -302,6 +302,25 @@ static ant_value_t js_stats_fn(ant_params_t) {
   js_set(js, ext, "parse", js_mknum((double)parse_mem));
   js_set(js, ext, "total", js_mknum((double)external_total));
   js_set(js, result, "external", ext);
+  {
+    ant_value_t cu = Ant_Object_Create(js);
+    size_t spare_bytes = (size_t)js->code_units.spare_count * (16u * 1024u);
+    js_set(js, cu, "held", js_mknum((double)js->code_units.held_bytes));
+    js_set(js, cu, "spare", js_mknum((double)spare_bytes));
+    js_set(js, cu, "spareCount", js_mknum((double)js->code_units.spare_count));
+    js_set(js, cu, "units", js_mknum((double)js->code_units.unit_count));
+    js_set(js, result, "codeUnits", cu);
+    ant_value_t gcobj = Ant_Object_Create(js);
+    js_set(js, gcobj, "lastLive", js_mknum((double)js->gc.last_live));
+    js_set(js, gcobj, "poolAlloc", js_mknum((double)js->gc.pool_alloc));
+    js_set(js, gcobj, "poolLastLive", js_mknum((double)js->gc.pool_last_live));
+    js_set(js, gcobj, "codeAlloc", js_mknum((double)js->gc.code_alloc));
+    js_set(js, gcobj, "offheapAlloc", js_mknum((double)js->gc.offheap_alloc));
+    js_set(js, gcobj, "offheapLastLive", js_mknum((double)js->gc.offheap_last_live));
+    js_set(js, gcobj, "nursery", js_mknum((double)js->gc.nursery_threshold));
+    js_set(js, gcobj, "epoch", js_mknum((double)js->gc.epoch));
+    js_set(js, result, "gcStats", gcobj);
+  }
   
   js_intern_stats_t intern_stats = js_intern_stats(js);
   ant_value_t intern = Ant_Object_Create(js);

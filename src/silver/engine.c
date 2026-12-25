@@ -312,8 +312,16 @@ sv_vm_t *sv_vm_create(ant_t *js) {
   vm->js = js;
   vm->fp = -1;
 
-  vm->stack_size = stack_size;
-  vm->max_frames = max_frames;
+  /* The user-visible limits stay at stack_size/max_frames, but only a small
+   * working window is committed up front.  The rest of the reserved VM
+   * storage is committed on demand by sv_vm_grow_stack/frames; committing
+   * the whole 984KB stack + frame array eagerly cost ~1.6MB per runtime. */
+  int init_slots = stack_size < 8192 ? stack_size : 8192;
+  int init_frames = max_frames < 128 ? max_frames : 128;
+  vm->stack_limit = stack_size;
+  vm->frames_limit = max_frames;
+  vm->stack_size = init_slots;
+  vm->max_frames = init_frames;
 
   vm->suspend.entry_fp = -1;
   vm->suspend.saved_fp = -1;
@@ -334,8 +342,8 @@ sv_vm_t *sv_vm_create(ant_t *js) {
   vm->frames = (sv_frame_t *)((char *)base + SV_STACK_RESERVE + SV_VM_GUARD_SIZE);
 
   if (
-    !sv_vm_commit_storage(vm->stack, (size_t)stack_size * sizeof(ant_value_t)) ||
-    !sv_vm_commit_storage(vm->frames, (size_t)max_frames * sizeof(sv_frame_t))
+    !sv_vm_commit_storage(vm->stack, (size_t)init_slots * sizeof(ant_value_t)) ||
+    !sv_vm_commit_storage(vm->frames, (size_t)init_frames * sizeof(sv_frame_t))
   ) {
     sv_vm_release_storage(base);
     free(vm->handler_stack);
@@ -375,7 +383,9 @@ bool sv_vm_reserve_handlers(sv_vm_t *vm, int extra) {
 
 static bool sv_vm_grow_frames(sv_vm_t *vm) {
   int new_max = vm->max_frames * 2;
-  if (new_max > SV_FRAMES_HARD_MAX) new_max = SV_FRAMES_HARD_MAX;
+  int limit = vm->frames_limit > 0 ? vm->frames_limit : (int)SV_FRAMES_HARD_MAX;
+  if (new_max > limit) new_max = limit;
+  if (new_max > (int)SV_FRAMES_HARD_MAX) new_max = (int)SV_FRAMES_HARD_MAX;
   if (new_max <= vm->max_frames) return false;
   if (!sv_vm_commit_storage(vm->frames, (size_t)new_max * sizeof(sv_frame_t))) return false;
   vm->max_frames = new_max;
@@ -384,7 +394,9 @@ static bool sv_vm_grow_frames(sv_vm_t *vm) {
 
 static bool sv_vm_grow_stack(sv_vm_t *vm) {
   int new_size = vm->stack_size * 2;
-  if (new_size > SV_STACK_HARD_MAX) new_size = SV_STACK_HARD_MAX;
+  int limit = vm->stack_limit > 0 ? vm->stack_limit : (int)SV_STACK_HARD_MAX;
+  if (new_size > limit) new_size = limit;
+  if (new_size > (int)SV_STACK_HARD_MAX) new_size = (int)SV_STACK_HARD_MAX;
   if (new_size <= vm->stack_size) return false;
   if (!sv_vm_commit_storage(vm->stack, (size_t)new_size * sizeof(ant_value_t))) return false;
   vm->stack_size = new_size;

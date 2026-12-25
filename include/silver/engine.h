@@ -1127,10 +1127,12 @@ struct sv_vm {
   ant_value_t *stack;
   int sp;
   int stack_size;
+  int stack_limit;
 
   sv_frame_t *frames;
   int fp;
   int max_frames;
+  int frames_limit;
 
   sv_upvalue_t *open_upvalues;
 

@@ -13,7 +13,7 @@
 #include <string.h>
 
 static constexpr size_t SV_CODE_BLOCK_SIZE = 16 * 1024;
-static constexpr uint32_t SV_CODE_SPARE_MAX = 64;
+static constexpr uint32_t SV_CODE_SPARE_MAX = 8;
 
 struct sv_code_block {
   sv_code_block_t *next;
@@ -374,8 +374,47 @@ void sv_code_units_drop_realm(ant_t *js, void *realm) {
   }
 }
 
+static void sv_code_units_trace(ant_t *js, const char *tag) {
+  static int enabled = -1;
+  if (enabled < 0) enabled = getenv("ANT_CODE_UNITS_TRACE") != NULL;
+  if (!enabled) return;
+  sv_code_units_t *u = &js->code_units;
+  size_t total = 0, top_bytes[5] = {0};
+  size_t units = 0, funcs_total = 0;
+  for (sv_code_unit_t *unit = u->units; unit; unit = unit->next) {
+    size_t bytes = 0, funcs = 0, blocks = 0;
+    for (size_t i = 0; i < unit->block_count; i++) {
+      if (!unit->blocks[i]) continue;
+      bytes += unit->blocks[i]->alloc_size;
+      blocks++;
+    }
+    for (sv_func_t *f = unit->funcs; f; f = f->unit_next) funcs++;
+    total += bytes;
+    units++;
+    funcs_total += funcs;
+    if (bytes > top_bytes[4]) {
+      size_t pos = 4;
+      while (pos > 0 && top_bytes[pos - 1] < bytes) {
+        top_bytes[pos] = top_bytes[pos - 1];
+        pos--;
+      }
+      top_bytes[pos] = bytes;
+    }
+    if (bytes > 64u * 1024u && units < 64)
+      fprintf(stderr, "[cu:%s] unit=%p realm=%p bytes=%zu blocks=%zu funcs=%zu immortal=%d pins=%u gc_epoch=%llu\n",
+        tag, (void*)unit, unit->realm, bytes, blocks, funcs,
+        (int)unit->immortal, unit->pins, (unsigned long long)unit->gc_epoch);
+  }
+  fprintf(stderr, "[cu:%s] units=%zu held=%zu blockSum=%zu funcs=%zu spare=%u/%zu top=%zu,%zu,%zu,%zu,%zu epoch=%llu\n",
+    tag, units, u->held_bytes, total, funcs_total, u->spare_count,
+    (size_t)u->spare_count * SV_CODE_BLOCK_SIZE,
+    top_bytes[0], top_bytes[1], top_bytes[2], top_bytes[3], top_bytes[4],
+    (unsigned long long)js->gc.epoch);
+}
+
 void sv_code_units_sweep(ant_t *js, uint64_t epoch) {
   sv_code_units_t *u = &js->code_units;
+  sv_code_units_trace(js, "pre-sweep");
   sv_code_unit_t *dying = NULL;
 
   for (sv_code_unit_t **link = &u->units; *link;) {
@@ -396,6 +435,7 @@ void sv_code_units_sweep(ant_t *js, uint64_t epoch) {
     next = unit->next;
     unit_free(js, unit);
   }
+  sv_code_units_trace(js, "post-sweep");
 }
 
 static void units_check_pins(ant_t *js) {
