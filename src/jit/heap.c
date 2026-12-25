@@ -242,6 +242,7 @@ static void jit_heap_chunk_unmap(jit_heap_chunk_t *c) {
 
 void jit_heap_release(MIR_heap_t h) {
   if (!h) return;
+  if (getenv("ANT_JIT_NO_HEAP_RELEASE")) return;
   if (getenv("ANT_JIT_TRACE")) {
     size_t empty = 0, avail = 0, full = 0, avail_live = 0, full_live = 0;
     size_t map_reserved = 0, map_committed = 0;

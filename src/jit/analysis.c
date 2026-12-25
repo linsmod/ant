@@ -570,6 +570,12 @@ bool jit_mark_self_binding_guards(
 }
 
 bool jit_is_eligible(sv_func_t *func) {
+  static int jit_off = -1;
+  if (jit_off < 0) {
+    const char *e = getenv("ANT_JIT_OFF");
+    jit_off = (e && e[0] && !(e[0] == '0' && e[1] == '\0')) ? 1 : 0;
+  }
+  if (jit_off) return false;
   if (func->is_generator || func->is_tla) return false;
   
   if (func->code_len > SV_JIT_MAX_CODE_BYTES) {

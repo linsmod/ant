@@ -828,7 +828,7 @@ static sv_jit_func_t jit_compile_tier(ant_t *js, sv_func_t *func, sv_closure_t *
 
   jit_release_gen_scratch(c->jc, c->ctx);
 
-  if (c->mod) {
+  if (c->mod && !(keep_module && getenv("ANT_JIT_KEEP_MOD"))) {
     if (keep_module_data) {
       /* Generated code may reference loaded data/bss section bytes, but not the
        * MIR item/prototype/import metadata. Keep the section memory alive (disarm
